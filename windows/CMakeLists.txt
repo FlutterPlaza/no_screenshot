@@ -25,7 +25,7 @@ target_include_directories(${PLUGIN_NAME} INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
 target_link_libraries(${PLUGIN_NAME} PRIVATE flutter flutter_wrapper_plugin)
-target_link_libraries(${PLUGIN_NAME} PRIVATE shlwapi)
+target_link_libraries(${PLUGIN_NAME} PRIVATE shlwapi dwmapi)
 
 # === Tests ===
 # Built when the example app sets include_no_screenshot_tests (see
@@ -56,7 +56,7 @@ add_executable(${TEST_RUNNER}
 )
 apply_standard_settings(${TEST_RUNNER})
 target_include_directories(${TEST_RUNNER} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(${TEST_RUNNER} PRIVATE gtest_main)
+target_link_libraries(${TEST_RUNNER} PRIVATE gtest_main dwmapi)
 
 include(GoogleTest)
 gtest_discover_tests(${TEST_RUNNER})
