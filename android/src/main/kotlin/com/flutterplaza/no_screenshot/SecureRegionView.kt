@@ -52,8 +52,9 @@ internal class SecureRegionViewFactory(private val messenger: BinaryMessenger) :
  * The view also tells Dart when Flutter starts and stops drawing it. Dart
  * makes no copy in between: see `_composited` in `secure_region.dart`. What
  * Dart is told has to err on one side only. "Drawn" while Flutter has stopped
- * drawing the view can stop the app; "not drawn" while it is drawn costs a
- * frame or two with an empty region.
+ * drawing the view can stop the app. "Not drawn" while it is drawn leaves a
+ * region whose child is painted again empty until the next frame Flutter
+ * draws with the view in it.
  */
 internal class SecureRegionView(
     context: Context,
@@ -153,9 +154,9 @@ internal class SecureRegionView(
      * view out.
      *
      * Looked at when the Flutter view is laid out, which is how a window
-     * changes its size, and before every draw of the window this view is in,
-     * for a size that was set in some other way (an animation of the view's
-     * bounds does not lay it out).
+     * changes its size, and in every traversal of the window this view is
+     * attached to, for a size that was set in some other way (an animation of
+     * the view's bounds does not lay it out).
      */
     private fun checkFlutterViewSize() {
         val view = flutterView ?: return

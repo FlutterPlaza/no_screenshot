@@ -354,7 +354,9 @@ class _BuilderObscuringMethod extends ObscuringMethod {
 /// outside the region, where a value that is hidden on the way would stay
 /// readable until it lands. Put the `Hero` around the region instead. What
 /// flies is then a region of its own, and a [controller] hides and reveals
-/// it with the others.
+/// it with the others. A `Navigator` in the child still flies the heroes of
+/// its own pages; those flights stay inside the region and are hidden with
+/// the rest.
 ///
 /// An [ObscuredRegion] only protects against onlookers: a blurred child is
 /// still painted, and a revealed one is ordinary screen content. To also keep

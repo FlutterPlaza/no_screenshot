@@ -53,11 +53,21 @@ import 'package:no_screenshot/src/obscuring_scope.dart';
 /// )
 /// ```
 ///
+/// With the [SecureRegion] on the outside, as here, nothing is drawn over its
+/// native view, which is the cheaper way round on Android.
+///
 /// Limitations:
 ///
 ///  * The region is a platform view, with the usual costs and restrictions of
 ///    one. On Android it uses Hybrid Composition, which slows down rendering
 ///    of the whole Flutter view while the region is on screen.
+///  * On Android, an app that shows regions can stop responding while its
+///    window is resized continuously, as when the edge of a freeform window
+///    is dragged. The cause is a deadlock in Flutter's engine that every
+///    Hybrid Composition view is exposed to
+///    (https://github.com/flutter/flutter/issues/196508). It needs Flutter
+///    to have drawn something over a region first: a dialog or a menu above
+///    one, or an `ObscuredRegion` that blurs around it.
 ///  * On Android the region is an opaque rectangle; see [backgroundColor]. It
 ///    does not fade with the route it is on either.
 ///  * The native copy trails the child by a frame or two, and the region is
@@ -65,9 +75,12 @@ import 'package:no_screenshot/src/obscuring_scope.dart';
 ///    on screen: when the app returns to the foreground, when the route
 ///    above it is popped, when its tab is selected, when it scrolls back
 ///    into view. On Android no copy is made before Flutter has drawn the
-///    native view itself, which is a frame or two later still. Use it for
-///    content that is static or changes occasionally, not for animations or
-///    video.
+///    native view itself, which is a frame or two later still, nor between
+///    a change of size of the app's window and the next frame Flutter draws:
+///    a region whose child is painted again in the meantime is empty for
+///    that long, which is a frame after a rotation and can be the whole time
+///    while a window is being resized. Use it for content that is static or
+///    changes occasionally, not for animations or video.
 ///  * The child is clipped to its own bounds, and must not contain platform
 ///    views, textures, or an `Overlay` or `Navigator` of its own. A
 ///    [SecureRegion] inside another one is simply part of it. A copy cannot

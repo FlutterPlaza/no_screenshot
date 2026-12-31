@@ -513,8 +513,9 @@ The native view only ever holds a picture of the child as it is being drawn. It 
 **Limitations.**
 
 - The region is a platform view. On Android it uses Hybrid Composition, which slows down rendering of the whole Flutter view while a region is on screen.
+- On Android, an app that shows regions can stop responding while its window is resized continuously, for example while the edge of a freeform or desktop-mode window is being dragged. The cause is a deadlock in Flutter's engine that every app with a Hybrid Composition view is exposed to ([flutter/flutter#196508](https://github.com/flutter/flutter/issues/196508)), and the plugin cannot prevent it. It needs Flutter to have drawn something over a region first: a dialog or a menu above one, or an `ObscuredRegion` that blurs around a `SecureRegion`. With the `SecureRegion` on the outside, as in the examples here, nothing is drawn over it. Rotating the device has not caused it in testing.
 - On Android the region is an opaque rectangle. It is filled with `backgroundColor` or, when that is not set, with the color of the nearest ancestor that paints a plain one (a `Material`, a `ColoredBox`, a `DecoratedBox`). Set `backgroundColor` where that guess is wrong, over a gradient or an image for example. The rectangle does not fade with route transitions, and ink splashes do not show through it.
-- The native copy trails the child by a frame or two. The region is empty until the first copy arrives, and again for a moment each time it comes back on screen: when the app returns to the foreground, when the page above it is closed, when its tab is selected, when it scrolls back into view. On Android no copy is made before Flutter has drawn the native view itself, which is a frame or two later still. Use it for content that is static or changes occasionally, not for animations or video.
+- The native copy trails the child by a frame or two. The region is empty until the first copy arrives, and again for a moment each time it comes back on screen: when the app returns to the foreground, when the page above it is closed, when its tab is selected, when it scrolls back into view. On Android no copy is made before Flutter has drawn the native view itself, which is a frame or two later still, nor between a change of size of the app's window and the next frame Flutter draws: a region whose child is painted again in the meantime is empty for that long, which is a frame after a rotation and can be the whole time while a window is being resized. Use it for content that is static or changes occasionally, not for animations or video.
 - The child is clipped to its bounds, and must not contain platform views, textures, or an `Overlay` or a `Navigator` of its own. A `SecureRegion` inside another one is simply part of it.
 - A region can be up to 16 384 device pixels long on a side and 16 777 216 device pixels in all (4 096 by 4 096, say). A larger one stays empty and reports an error.
 - Only what the child paints in its own place is protected. What it has painted elsewhere is ordinary Flutter content: overlays it opens (menus, tooltips, text selection handles, the item being dragged out of a reorderable list) and `Ink` decorations, which the `Material` above the region paints. Put a `SecureRegion` around the content of the overlay, and a `Material` inside the region, to protect those as well.
@@ -589,7 +590,7 @@ ObscuredRegion(method: const BlackBar(), child: Text(iban))
 
 > **Note:** A method only reaches what the child paints in its own place. An `Ink` decoration is painted by the `Material` above the region (put a `Material` inside the region), and a menu or a tooltip the child opened before it was hidden stays as it is.
 
-> **Note:** A `Hero` inside an `ObscuredRegion` does not fly, whether the child is hidden or revealed. A flight is painted above the page, outside the region, and a value that was hidden on its way would stay readable until it landed. Put the `Hero` around the `ObscuredRegion` or the `ObscuredText` instead: what flies is then a region of its own, which a `controller` hides and reveals with the others.
+> **Note:** A `Hero` inside an `ObscuredRegion` does not fly, whether the child is hidden or revealed. A flight is painted above the page, outside the region, and a value that was hidden on its way would stay readable until it landed. (A `Navigator` that is itself inside the region still flies the heroes of its own pages. Those flights stay inside the region and are hidden with the rest.) Put the `Hero` around the `ObscuredRegion` or the `ObscuredText` instead: what flies is then a region of its own, which a `controller` hides and reveals with the others.
 
 #### ObscuredText: hide a text, keep its format readable
 
@@ -658,6 +659,8 @@ SecureRegion(
 ```
 
 Screenshots and screen recordings then leave the value out both while it is hidden and while it is revealed, and so do the app switcher and the recents screen. The example app has a pay statement built this way.
+
+Prefer the `SecureRegion` on the outside, as above. The other way round works too, but on Android the blur of an `ObscuredRegion` around a `SecureRegion` makes Flutter composite one more surface above the native view for as long as the value is hidden.
 
 ### macOS Demo
 
