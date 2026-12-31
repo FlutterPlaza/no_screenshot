@@ -96,6 +96,9 @@ class _FakeNativeViews {
   /// What `clear` calls fail with, while not null.
   PlatformException? failClears;
 
+  /// What `clear` calls wait for before they are answered, while not null.
+  Completer<void>? holdClears;
+
   final List<Map<Object?, Object?>> created = <Map<Object?, Object?>>[];
   final List<_Update> updates = <_Update>[];
 
@@ -214,6 +217,7 @@ class _FakeNativeViews {
           if (failUpdates != null) throw failUpdates!;
           updates.add(_Update(viewId, arguments));
         case 'clear':
+          await holdClears?.future;
           if (failClears != null) throw failClears!;
           clears.add(arguments['background'] as int?);
           clearedViews.add(viewId);
@@ -754,6 +758,61 @@ void main() {
         _hideApp(tester);
         await _settle(tester);
         expect(tester.takeException(), isNull);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('says nothing when the view to empty was replaced before '
+          'it could not be', (WidgetTester tester) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+        Widget app({required bool offstage, Color? backgroundColor}) => _screen(
+          Offstage(
+            offstage: offstage,
+            child: SecureRegion(
+              backgroundColor: backgroundColor,
+              child: _box(_red),
+            ),
+          ),
+        );
+
+        await tester.pumpWidget(app(offstage: false));
+        await _settle(tester);
+        expect(native.calls, <String>['update']);
+
+        // The view is emptied as its child stops being drawn, and the
+        // answer is a long time coming.
+        final Completer<void> answer = Completer<void>();
+        native
+          ..holdClears = answer
+          ..failClears = PlatformException(code: 'draw_failed');
+        await tester.pumpWidget(app(offstage: true));
+        await _settle(tester);
+
+        // Meanwhile another view takes the place of the first, and is given
+        // the child.
+        await tester.pumpWidget(app(offstage: false, backgroundColor: _blue));
+        await _settle(tester);
+        expect(native.created, hasLength(2));
+        expect(native.calls, <String>['update', 'update']);
+        expect(native.updates.last.viewId, native.created.last['id']);
+
+        // The first view could not be emptied. It is gone, and what it says
+        // is nothing to the one in its place: no error, and nothing to look
+        // at again when the app is resumed.
+        answer.complete();
+        await _settle(tester);
+        native
+          ..holdClears = null
+          ..failClears = null;
+        expect(tester.takeException(), isNull);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await _settle(tester);
+        expect(native.calls, <String>['update', 'update']);
         debugDefaultTargetPlatformOverride = null;
       });
 

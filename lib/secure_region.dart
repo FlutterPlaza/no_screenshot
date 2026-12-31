@@ -356,8 +356,10 @@ class _SecureRegionState extends State<SecureRegion> {
         .then<void>(
           (_) {},
           onError: (Object error, StackTrace stack) {
-            // A view that is already gone has nothing left to show.
+            // A view that is already gone has nothing left to show, and
+            // neither has one that another has taken the place of since.
             if (error is MissingPluginException) return;
+            if (!identical(channel, _channel)) return;
             // This one still shows its picture. It is emptied again the
             // next time it should be empty, and the app coming back is one
             // more occasion to look at it.
