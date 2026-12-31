@@ -1764,6 +1764,132 @@ void main() {
         debugDefaultTargetPlatformOverride = null;
       });
 
+      // Here the outer region stays, and so does its layer, with the layers
+      // of what left it still below: nothing was painted since. Only the
+      // render objects know that the card is on its own.
+      for (final String how in <String>['offstage', 'in a tab not shown']) {
+        testWidgets('keeps a region out of a picture of what it left another '
+            'one in, $how', (WidgetTester tester) async {
+          debugDefaultTargetPlatformOverride = platform;
+          final _FakeNativeViews native = _FakeNativeViews(tester);
+          final GlobalKey card = GlobalKey();
+          final Widget region = _cardWithRegion(card);
+          Widget app({required bool shown, required bool inside}) {
+            final Widget page = Row(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                SecureRegion(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      _box(_blue, width: 20, height: 10),
+                      if (inside) region,
+                    ],
+                  ),
+                ),
+                if (!inside) region,
+              ],
+            );
+            return _screen(
+              how == 'offstage'
+                  ? Offstage(offstage: !shown, child: page)
+                  : IndexedStack(
+                      index: shown ? 0 : 1,
+                      alignment: Alignment.topLeft,
+                      children: <Widget>[page, _box(_green)],
+                    ),
+            );
+          }
+
+          await tester.pumpWidget(app(shown: true, inside: true));
+          await _settle(tester);
+          final Object? outer = native.created.first['id'];
+          expect(native.updates.last.viewId, outer);
+          expect(native.updates.last.pixelAt(30, 5), _red);
+
+          await tester.pumpWidget(app(shown: false, inside: true));
+          await _settle(tester);
+          await tester.pumpWidget(app(shown: false, inside: false));
+          await _settle(tester);
+
+          // Flutter lets the app take this picture: nothing in the card has
+          // to be painted again for having moved.
+          final RenderRepaintBoundary boundary = tester
+              .renderObject<RenderRepaintBoundary>(
+                find.byKey(card, skipOffstage: false),
+              );
+          expect(boundary.debugNeedsPaint, isFalse);
+          expect(_countRed(await _pictureOf(tester, boundary)), 0);
+
+          await tester.pumpWidget(app(shown: true, inside: false));
+          expect(await _redPaintedByFlutter(tester), 0);
+          await _settle(tester);
+          expect(await _redPaintedByFlutter(tester), 0);
+          expect(_countRed(await _pictureOf(tester, boundary)), 0);
+          // On its own again, the region shows its child itself.
+          expect(native.updates.last.viewId, isNot(outer));
+          expect(native.updates.last.pixelAt(10, 5), _red);
+          debugDefaultTargetPlatformOverride = null;
+        });
+      }
+
+      testWidgets('keeps a region that is gone out of a picture of what it '
+          'was painted in', (WidgetTester tester) async {
+        debugDefaultTargetPlatformOverride = platform;
+        _FakeNativeViews(tester);
+        final GlobalKey card = GlobalKey();
+        Widget app({required bool shown, required bool there}) => _screen(
+          Offstage(
+            offstage: !shown,
+            child: Align(
+              alignment: Alignment.topLeft,
+              child: SecureRegion(
+                child: RepaintBoundary(
+                  key: card,
+                  child: SizedBox(
+                    width: 20,
+                    height: 10,
+                    child: there
+                        ? SecureRegion(child: _box(_red, width: 20, height: 10))
+                        : null,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.pumpWidget(app(shown: true, there: true));
+        await _settle(tester);
+        await tester.pumpWidget(app(shown: false, there: true));
+        await _settle(tester);
+        await tester.pumpWidget(app(shown: false, there: false));
+        await _settle(tester);
+
+        // The card has to be painted again, and nothing does so while the
+        // page is not drawn: its layers are still those of the region that
+        // is gone. In a debug build Flutter stops an app that asks for a
+        // picture now. A release build has no such check.
+        final RenderRepaintBoundary boundary = tester
+            .renderObject<RenderRepaintBoundary>(
+              find.byKey(card, skipOffstage: false),
+            );
+        expect(boundary.debugNeedsPaint, isTrue);
+        final OffsetLayer layer = boundary.debugLayer! as OffsetLayer;
+        final ByteData picture = (await tester.runAsync<ByteData?>(() async {
+          final image = await layer.toImage(Offset.zero & boundary.size);
+          try {
+            return await image.toByteData();
+          } finally {
+            image.dispose();
+          }
+        }))!;
+        expect(_countRed(picture.buffer.asUint8List()), 0);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
       testWidgets('shows a region inside it again after a snapshot', (
         WidgetTester tester,
       ) async {

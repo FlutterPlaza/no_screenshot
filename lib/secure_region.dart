@@ -720,13 +720,22 @@ class _RenderSecureRegionContent extends RenderProxyBox {
         _SecureContentLayer();
     layer
       ..onChanged = _handleChanged
-      ..onAttachmentChanged = _handleAttachmentChanged;
+      ..onAttachmentChanged = _handleAttachmentChanged
+      ..isBelowAnother = _isBelowAnother;
     context.pushLayer(layer, super.paint, offset);
   }
 
   void _handleChanged() => onChanged();
 
   void _handleAttachmentChanged() => onAttachmentChanged();
+
+  /// Whether the child of another region is where this render object is now.
+  bool _isBelowAnother() {
+    for (RenderObject? node = parent; node != null; node = node.parent) {
+      if (node is _RenderSecureRegionContent) return true;
+    }
+    return false;
+  }
 
   /// Whether the child is among what Flutter draws, and this region is the
   /// one to show it.
@@ -766,7 +775,8 @@ class _RenderSecureRegionContent extends RenderProxyBox {
   void dispose() {
     _contentLayer.layer
       ?..onChanged = null
-      ..onAttachmentChanged = null;
+      ..onAttachmentChanged = null
+      ..isBelowAnother = null;
     _contentLayer.layer = null;
     super.dispose();
   }
@@ -784,6 +794,10 @@ class _RenderSecureRegionContent extends RenderProxyBox {
 class _SecureContentLayer extends ContainerLayer {
   VoidCallback? onChanged;
   VoidCallback? onAttachmentChanged;
+
+  /// Whether the render object this layer belongs to is inside the child of
+  /// another region now; see [isInsideAnother].
+  bool Function()? isBelowAnother;
   bool _capturing = false;
 
   /// What this layer added to the last scene that took it in from outside:
@@ -791,14 +805,21 @@ class _SecureContentLayer extends ContainerLayer {
   /// first such scene.
   bool? _addedChildren;
 
-  /// Whether this layer is inside the layer of another region.
+  /// Whether this layer is inside the layer of another region, and still
+  /// belongs there.
   ///
   /// What matters is where the child is painted, not where its widget is: a
   /// region in a menu opened from inside another region is painted by the
   /// overlay, outside that region, and needs a view of its own.
+  ///
+  /// The layers say where the child was painted last. While nothing around
+  /// it is drawn, a region can leave another one without being painted
+  /// again, and its layer then stays where it was. So the render objects
+  /// have to agree: where the two differ the region counts as on its own,
+  /// which adds nothing to any scene.
   bool get isInsideAnother {
     for (Layer? layer = parent; layer != null; layer = layer.parent) {
-      if (layer is _SecureContentLayer) return true;
+      if (layer is _SecureContentLayer) return isBelowAnother?.call() ?? false;
     }
     return false;
   }
