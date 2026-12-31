@@ -1,3 +1,8 @@
+## Unreleased
+
+- fix(ios): attach screenshot protection only to the Flutter host window and only while protection is requested. Restore the window layer when protection is disabled so temporary native alert windows are not modified.
+- fix(ios): retry pending screenshot protection and refresh screen recording detection when a pre-warmed Flutter engine gets a host window.
+
 ## 2.1.0
 
 - fix(ios): fixed a fatal `NSInternalInconsistencyException` ("Sending a message before the FlutterEngine has been run") raised from the event-stream poll after the engine was torn down, seen on iOS apps running on a Mac while in the background ([#182](https://github.com/FlutterPlaza/no_screenshot/issues/182)). The poll now stops on `onCancel` and when the engine is deallocated, no longer keeps the plugin alive, and holds pending events while the engine has no view controller or the app is in the background, delivering them once both are back. On macOS (whose plugin API has no engine-detach hook) the poll likewise no longer keeps the plugin alive and stops on `onCancel`.

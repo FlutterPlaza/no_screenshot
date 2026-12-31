@@ -8,6 +8,11 @@ class ScreenshotSnapshot {
   /// Use [wasScreenshotTaken] to detect screenshot events on all platforms.
   final String screenshotPath;
 
+  /// Whether screenshot protection is currently requested.
+  ///
+  /// This is the requested state on every platform. On iOS the secure layer
+  /// may engage slightly later, once the Flutter host window is available;
+  /// `screenshotOff()` returns whether it is engaged at the time of the call.
   final bool isScreenshotProtectionOn;
   final bool wasScreenshotTaken;
   final bool isScreenRecording;

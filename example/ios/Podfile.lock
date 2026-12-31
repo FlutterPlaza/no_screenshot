@@ -1,6 +1,6 @@
 PODS:
   - Flutter (1.0.0)
-  - no_screenshot (0.10.0):
+  - no_screenshot (2.0.1):
     - Flutter
 
 DEPENDENCIES:
@@ -14,9 +14,9 @@ EXTERNAL SOURCES:
     :path: ".symlinks/plugins/no_screenshot/ios"
 
 SPEC CHECKSUMS:
-  Flutter: cabc95a1d2626b1b06e7179b784ebcf0c0cde467
-  no_screenshot: 858289d30acbf967046df565d880f7d57f66f692
+  Flutter: 71a624a5bc0c04062bf19101d501e466baf2fb47
+  no_screenshot: b0da13a6e7fb92706ab1082f6d6662cf300aa889
 
-PODFILE CHECKSUM: cc1f88378b4bfcf93a6ce00d2c587857c6008d3b
+PODFILE CHECKSUM: a57f30d18f102dd3ce366b1d62a55ecbef2158e5
 
-COCOAPODS: 1.16.2
+COCOAPODS: 1.17.0
