@@ -33,6 +33,8 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     private var eventSink: FlutterEventSink? = nil
     private var isEventPollRunning: Bool = false
     private var eventPollGeneration: Int = 0
+    // Weak: the engine owns its registrars. Nil means the engine is gone.
+    private weak var registrar: FlutterPluginRegistrar?
     private var lastSharedPreferencesState: String = ""
     private var hasSharedPreferencesChanged: Bool = false
     private var isImageOverlayModeEnabled: Bool = false
@@ -66,13 +68,14 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         eventChannel = FlutterEventChannel(name: eventChannelName, binaryMessenger: registrar.messenger())
 
         let instance = IOSNoScreenshotPlugin()
+        instance.registrar = registrar
 
         registrar.addMethodCallDelegate(instance, channel: methodChannel!)
         eventChannel?.setStreamHandler(instance)
         registrar.addApplicationDelegate(instance)
         registrar.addSceneDelegate(instance)
         // The engine only calls detachFromEngine(for:) on published
-        // instances, so publishing is what makes the teardown below run.
+        // instances, so publishing is what makes that teardown run.
         registrar.publish(instance)
     }
 
@@ -673,13 +676,9 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         return nil
     }
 
-    // The engine can be torn down without onCancel ever running (seen on
-    // "Designed for iPad" apps on a Mac when the window closes in the
-    // background). The sink then still points at the dead engine, and
-    // calling it raises an uncatchable NSInternalInconsistencyException
-    // ("Sending a message before the FlutterEngine has been run") (#182).
-    // Only this instance's state is torn down: the channels are static and
-    // may already belong to a newer engine's plugin instance.
+    // Called when the engine is deallocated. Only this instance's state is
+    // torn down: the channels are static and may already belong to a newer
+    // engine's plugin instance.
     public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
         stopEventStream()
         NotificationCenter.default.removeObserver(self)
@@ -716,10 +715,23 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
             isEventPollRunning = false
             return
         }
-        // Hold a pending change while the app is in the background and
-        // deliver it on return to the foreground: this is where the engine
-        // may already be torn down without the plugin having been told.
-        if hasSharedPreferencesChanged && UIApplication.shared.applicationState != .background {
+        // The engine's registrar is gone, so the engine is too.
+        guard let registrar = registrar else {
+            stopEventStream()
+            return
+        }
+        // An engine whose view controller was released is shut down without
+        // onCancel or detachFromEngine running, yet it can stay allocated
+        // (seen on "Designed for iPad" apps on a Mac when the window closes
+        // in the background). Calling the sink then raises an uncatchable
+        // NSInternalInconsistencyException ("Sending a message before the
+        // FlutterEngine has been run") on engines that do not drop such
+        // sends themselves (#182). So a pending change is held while the
+        // engine has no view controller or the app is in the background,
+        // and delivered once both are back.
+        if hasSharedPreferencesChanged
+            && registrar.viewController != nil
+            && UIApplication.shared.applicationState != .background {
             hasSharedPreferencesChanged = false
             eventSink(lastSharedPreferencesState)
         }
