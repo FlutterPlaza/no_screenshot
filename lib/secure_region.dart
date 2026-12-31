@@ -146,7 +146,8 @@ class _SecureRegionState extends State<SecureRegion> {
   /// that shows the child as it was, and is dropped.
   int _generation = 0;
 
-  /// The last copy did not reach the native view.
+  /// The last copy did not reach the native view, or the view could not be
+  /// emptied: it does not show what it should.
   bool _copyFailed = false;
 
   /// The child is too large to copy, and that has been reported.
@@ -347,9 +348,13 @@ class _SecureRegionState extends State<SecureRegion> {
           (_) {},
           onError: (Object error, StackTrace stack) {
             // A view that is already gone has nothing left to show.
-            if (error is! MissingPluginException) {
-              _report(error, stack, 'while emptying a SecureRegion');
-            }
+            if (error is MissingPluginException) return;
+            // This one still shows its picture. It is emptied again the
+            // next time it should be empty, and the app coming back is one
+            // more occasion to look at it.
+            _nativeEmpty = false;
+            _copyFailed = true;
+            _report(error, stack, 'while emptying a SecureRegion');
           },
         );
   }
@@ -431,7 +436,9 @@ class _SecureRegionState extends State<SecureRegion> {
       }
       return;
     }
-    _oversizeReported = false;
+    // Only a child that is drawn and fits says that this is over. A copy
+    // asked for while it is not drawn says nothing about its size.
+    if (content.isPainted) _oversizeReported = false;
 
     _captureRunning = true;
     _contentDirty = false;
@@ -770,6 +777,11 @@ class _SecureContentLayer extends ContainerLayer {
   VoidCallback? onAttachmentChanged;
   bool _capturing = false;
 
+  /// What this layer added to the last scene that took it in from outside:
+  /// its children, as part of another region, or nothing. Null before the
+  /// first such scene.
+  bool? _addedChildren;
+
   /// Whether this layer is inside the layer of another region.
   ///
   /// What matters is where the child is painted, not where its widget is: a
@@ -810,46 +822,60 @@ class _SecureContentLayer extends ContainerLayer {
     return false;
   }
 
-  // What this layer adds to a scene depends on where it is: nothing on its
-  // own, its children inside another region. Flutter keeps what a layer was
-  // made into for as long as nothing below it changes, and a layer can go
-  // from one place to the other without anything below it changing, or even
-  // being painted again. The next two methods see to it that nothing made
-  // in one place is used in the other.
-
   @override
   void attach(Object owner) {
     super.attach(owner);
-    // The empty layer this one has from a time on its own, in the tree or
-    // out of it (in the picture a `SnapshotWidget` takes of what is around
-    // it), would stand in for the child in the copies of the region it is in
-    // now. Giving it up also makes the layer above start over.
-    if (engineLayer != null && isInsideAnother) engineLayer = null;
     onAttachmentChanged?.call();
   }
 
   @override
   void detach() {
-    // Inside another region, what the layers above made of this one holds
-    // the child. They may be taken anywhere from here, this layer with them,
-    // into the tree or not, and what they made must not go along: on its own
-    // this layer gives nothing. The layer right above is told to start over,
-    // and those above it hear of it when the next scene is put together.
-    parent?.markNeedsAddToScene();
     super.detach();
     onAttachmentChanged?.call();
   }
 
+  // What this layer adds to a scene depends on where it is: nothing on its
+  // own, its children inside another region. Flutter keeps what a layer was
+  // made into for as long as nothing below it changes, and uses that again
+  // in the next scene. A layer can go from one place to the other without
+  // anything below it changing or being painted again, and, while nothing
+  // around it is drawn, without being attached or detached either.
+  //
+  // So the layer looks at where it is each time a scene is put together.
+  // Flutter first asks every layer of a scene whether it changed, and a
+  // layer that would now add something else says it did. All the layers
+  // above then start over, and nothing they made of this one in the other
+  // place is used again.
+  @override
+  void updateSubtreeNeedsAddToScene() {
+    final bool inside = isInsideAnother;
+    if (_addedChildren != null && _addedChildren != inside) {
+      // The empty layer from the time on its own would stand in for the
+      // child in the copies of the region around it.
+      if (inside) engineLayer = null;
+      markNeedsAddToScene();
+    }
+    super.updateSubtreeNeedsAddToScene();
+  }
+
   @override
   void addToScene(ui.SceneBuilder builder) {
+    // Its own copy. Nothing above the layer is made from it, so it does not
+    // count as a scene the layer was taken into.
+    if (_capturing) {
+      addChildrenToScene(builder);
+      return;
+    }
     // Nothing gets inside another region but the copies of that region and
     // pictures taken of parts of its child, and this layer is part of that
     // child. It keeps no engine layer there: what the layers around it retain
     // is then always the child.
-    if (_capturing || isInsideAnother) {
+    if (isInsideAnother) {
+      _addedChildren = true;
       addChildrenToScene(builder);
       return;
     }
+    _addedChildren = false;
     // Having an engine layer lets the framework retain this layer while
     // nothing below it changes, so this method is only reached when the child
     // actually needs a new copy (or on first use).
