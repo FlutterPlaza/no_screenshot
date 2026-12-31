@@ -126,7 +126,6 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         guard let window = hostWindow else { return false }
         if isProtected(window) { return true }
         guard let rootLayer = window.layer.superlayer else { return false }
-        disablePreventScreenshot()
 
         let field = UITextField()
         field.semanticContentAttribute = .forceLeftToRight  // RTL fix
@@ -144,7 +143,10 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         } else {
             candidate = field.layer.sublayers?.first
         }
+        // Bail out before touching the previously protected window: if the
+        // secure canvas cannot be built, whatever is protected stays protected.
         guard let container = candidate else { return false }
+        disablePreventScreenshot()
 
         field.layer.frame = .zero
         // Leave an anchor at the original position so disabling restores the stacking order.
@@ -686,11 +688,19 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         refreshRecordingState(timestamp: Int64(Date().timeIntervalSince1970 * 1000))
     }
 
+    private var foregroundScreenIsCaptured: Bool {
+        let scene = UIApplication.shared.connectedScenes
+            .first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene
+        return scene?.screen.isCaptured ?? false
+    }
+
     private func refreshRecordingState(timestamp: Int64 = 0) {
         guard isRecordingListening else { return }
         let screen = hostWindow.flatMap(screenForWindow)
         recordingScreen = screen
-        isScreenRecording = screen?.isCaptured ?? false
+        // Without a host window yet (pre-warmed engine), fall back to the
+        // foreground scene's screen so an ongoing recording is not missed.
+        isScreenRecording = screen?.isCaptured ?? foregroundScreenIsCaptured
         updateHostWindowObserver()
         updateSharedPreferencesState("", timestamp: timestamp)
     }
