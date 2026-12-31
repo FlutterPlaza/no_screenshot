@@ -94,6 +94,11 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         // The engine only calls detachFromEngine(for:) on published
         // instances, so publishing is what makes that teardown run.
         registrar.publish(instance)
+
+        registrar.register(
+            SecureRegionViewFactory(messenger: registrar.messenger()),
+            withId: secureRegionViewType
+        )
     }
 
     // MARK: - Inline Screenshot Prevention (replaces ScreenProtectorKit)

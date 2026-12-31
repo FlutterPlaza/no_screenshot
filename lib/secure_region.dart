@@ -1,0 +1,550 @@
+import 'dart:async';
+import 'dart:ui' as ui;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:no_screenshot/constants.dart';
+import 'package:no_screenshot/obscured_region.dart';
+import 'package:no_screenshot/src/obscuring_scope.dart';
+
+/// Hides only its [child] from screenshots and screen recordings, leaving the
+/// rest of the screen capturable.
+///
+/// **Experimental.** Supported on iOS and Android only; see [isSupported].
+///
+/// ```dart
+/// Row(
+///   children: [
+///     const Text('Account number: '),
+///     SecureRegion(child: Text(accountNumber)),
+///   ],
+/// )
+/// ```
+///
+/// Unlike `SecureWidget` and `NoScreenshot.screenshotOff()`, which protect the
+/// whole window, a [SecureRegion] protects a single rectangle. The operating
+/// system can only do that for content it draws itself, so the child is never
+/// painted into Flutter's own (capturable) surface: it is rasterized off
+/// screen and shown through a small native view that the system keeps out of
+/// captures. The child stays in the widget tree, so layout, gestures, focus
+/// and semantics work as usual.
+///
+/// What a capture shows in place of the child:
+///
+///  * **iOS** — nothing. Screenshots, screen recordings and mirroring show
+///    whatever is behind the region.
+///  * **Android** — a black rectangle, in screenshots, screen recordings,
+///    casting and the recents thumbnail. Android 11 and older cannot leave
+///    part of a screenshot out: there the system refuses to take one at all
+///    while the region is visible, as it does for a window protected with
+///    `screenshotOff()`.
+///
+/// A [SecureRegion] protects against captures, not against onlookers. Combine
+/// it with an `ObscuredRegion` or an `ObscuredText`, either way around, to
+/// also keep the child hidden on screen until the user asks to see it:
+///
+/// ```dart
+/// SecureRegion(
+///   child: ObscuredText(balance, mask: ObscuringMask.money),
+/// )
+/// ```
+///
+/// Limitations:
+///
+///  * The region is a platform view, with the usual costs and restrictions of
+///    one. On Android it uses Hybrid Composition, which slows down rendering
+///    of the whole Flutter view while the region is on screen.
+///  * On Android the region is an opaque rectangle; see [backgroundColor]. It
+///    does not fade with the route it is on either.
+///  * The native copy trails the child by a frame or two, and the region is
+///    empty until the first copy arrives and again each time the app comes
+///    back to the foreground. Use it for content that is static or changes
+///    occasionally, not for animations or video.
+///  * The child is clipped to its own bounds, and must not contain platform
+///    views or textures.
+///  * Overlays the child opens elsewhere (menus, tooltips, text selection
+///    handles) are ordinary Flutter content and are not protected.
+///  * iOS apps running on a Mac ("Designed for iPad") are shown normally but
+///    not protected, like the rest of this plugin.
+class SecureRegion extends StatefulWidget {
+  const SecureRegion({super.key, required this.child, this.backgroundColor});
+
+  /// The widget to keep out of screenshots and screen recordings.
+  final Widget child;
+
+  /// Painted behind [child].
+  ///
+  /// On iOS the region is see-through wherever the child paints nothing, and
+  /// this can be left null. On Android it cannot be: there the region is
+  /// filled with this color, or, when it is null, with the color of the
+  /// nearest ancestor that paints one (a `Material`, a `ColoredBox`, a
+  /// `DecoratedBox` with a plain color). Set it when that guess is wrong, for
+  /// example over a gradient or an image.
+  ///
+  /// The color of the ancestor is read when the region is built and each time
+  /// its child is copied. A change in between shows with the next of those.
+  final Color? backgroundColor;
+
+  /// Whether the current platform can protect a single widget.
+  ///
+  /// When this is false, a [SecureRegion] shows its child unprotected. Use
+  /// `SecureWidget` there to protect the whole window instead.
+  static bool get isSupported =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.iOS ||
+          defaultTargetPlatform == TargetPlatform.android);
+
+  @override
+  State<SecureRegion> createState() => _SecureRegionState();
+}
+
+class _SecureRegionState extends State<SecureRegion> {
+  final GlobalKey _contentKey = GlobalKey(debugLabel: 'SecureRegion content');
+
+  // Lets the child keep its state when an ObscuredRegion around the region
+  // starts or stops hiding it.
+  final GlobalKey _childKey = GlobalKey(debugLabel: 'SecureRegion child');
+
+  /// Channel of the native view currently showing the child, once created.
+  MethodChannel? _channel;
+  double? _pixelRatio;
+  AppLifecycleListener? _lifecycle;
+
+  /// What the native view shows where the copy is transparent or missing.
+  /// Null where the view can be see-through instead.
+  Color? _fill;
+
+  /// The child changed since the last copy was started.
+  bool _contentDirty = false;
+  bool _captureScheduled = false;
+  bool _captureRunning = false;
+
+  /// Goes up each time the native view is emptied. A copy started before
+  /// that shows the child as it was, and is dropped.
+  int _generation = 0;
+
+  /// The last copy did not reach the native view.
+  bool _copyFailed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (!SecureRegion.isSupported) return;
+    _lifecycle = AppLifecycleListener(
+      onHide: _empty,
+      onShow: _handleShow,
+      onResume: () {
+        if (_copyFailed) _requestCapture();
+      },
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final double pixelRatio =
+        MediaQuery.maybeDevicePixelRatioOf(context) ??
+        View.of(context).devicePixelRatio;
+    if (pixelRatio != _pixelRatio) {
+      _pixelRatio = pixelRatio;
+      _requestCapture();
+    }
+  }
+
+  @override
+  void dispose() {
+    _lifecycle?.dispose();
+    _channel = null;
+    super.dispose();
+  }
+
+  void _handleViewCreated(int id) {
+    _channel = MethodChannel('$secureRegionViewType/$id');
+    _requestCapture();
+  }
+
+  /// Flutter draws nothing while the app is hidden, so an `ObscuredRegion`
+  /// that hid the child as the app left the foreground has not been built
+  /// yet. Copying before the next frame would bring the old picture back.
+  void _handleShow() {
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _requestCapture();
+    }, debugLabel: 'SecureRegion.show');
+    SchedulerBinding.instance.ensureVisualUpdate();
+  }
+
+  /// Empties the native view at once, without waiting for a frame.
+  ///
+  /// The view keeps showing its last picture for as long as nobody replaces
+  /// it, and that picture may be of a value that has since been hidden.
+  void _empty() {
+    _generation++;
+    final MethodChannel? channel = _channel;
+    if (channel == null) return;
+    channel
+        .invokeMethod<void>('clear', <String, Object?>{
+          'background': _fill?.toARGB32(),
+        })
+        .then<void>(
+          (_) {},
+          onError: (Object error, StackTrace stack) {
+            // A view that is already gone has nothing left to show.
+            if (error is! MissingPluginException) {
+              _report(error, stack, 'while emptying a SecureRegion');
+            }
+          },
+        );
+  }
+
+  void _report(Object error, StackTrace stack, String context) {
+    FlutterError.reportError(
+      FlutterErrorDetails(
+        exception: error,
+        stack: stack,
+        library: 'no_screenshot',
+        context: ErrorDescription(context),
+      ),
+    );
+  }
+
+  /// Copies the child into the native view after the current frame.
+  ///
+  /// Called while the frame is being composited, so it must not touch the
+  /// widget or render trees.
+  void _requestCapture() {
+    _contentDirty = true;
+    if (_captureScheduled || _captureRunning || _channel == null) return;
+    _captureScheduled = true;
+    final SchedulerPhase phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.idle ||
+        phase == SchedulerPhase.postFrameCallbacks) {
+      scheduleMicrotask(_capture);
+    } else {
+      SchedulerBinding.instance.addPostFrameCallback(
+        (_) => _capture(),
+        debugLabel: 'SecureRegion.capture',
+      );
+    }
+  }
+
+  Future<void> _capture() async {
+    _captureScheduled = false;
+    final MethodChannel? channel = _channel;
+    final double? pixelRatio = _pixelRatio;
+    if (!mounted || channel == null || pixelRatio == null) return;
+    final RenderObject? content = _contentKey.currentContext
+        ?.findRenderObject();
+    if (content is! _RenderSecureRegionContent) return;
+
+    _captureRunning = true;
+    _contentDirty = false;
+    final int generation = _generation;
+    // An ancestor can change color without this widget being rebuilt, so the
+    // fill is looked up again for every copy.
+    if (_fill != null) _fill = _resolveFill();
+    final int? background = _fill?.toARGB32();
+    try {
+      final ui.Image? image = await content.toImage(pixelRatio);
+      if (image == null) return;
+      final int width = image.width;
+      final int height = image.height;
+      final ByteData? bytes;
+      try {
+        bytes = await image.toByteData();
+      } finally {
+        image.dispose();
+      }
+      if (bytes == null) throw StateError('The copy could not be read back.');
+      // The view was replaced, removed or emptied while the copy was being
+      // made.
+      if (!identical(channel, _channel) || generation != _generation) return;
+      await channel.invokeMethod<void>('update', <String, Object?>{
+        'width': width,
+        'height': height,
+        'pixelRatio': pixelRatio,
+        'background': background,
+        'pixels': bytes.buffer.asUint8List(
+          bytes.offsetInBytes,
+          bytes.lengthInBytes,
+        ),
+      });
+      _copyFailed = false;
+    } on MissingPluginException {
+      // The native view was disposed before the copy reached it.
+    } catch (error, stack) {
+      // The region goes empty rather than falling back to painting the child
+      // where it can be captured, or keeping a picture of what it used to
+      // be.
+      _copyFailed = true;
+      if (mounted && identical(channel, _channel)) _empty();
+      _report(
+        error,
+        stack,
+        'while copying a SecureRegion into its secure surface',
+      );
+    } finally {
+      _captureRunning = false;
+      if (mounted && _contentDirty) _requestCapture();
+    }
+  }
+
+  /// The color Android fills the region with: [SecureRegion.backgroundColor]
+  /// over whatever the ancestors paint behind the region, as far up as it
+  /// takes to get an opaque color.
+  Color _resolveFill() {
+    const Color transparent = Color(0x00000000);
+    Color fill = widget.backgroundColor ?? transparent;
+    if (fill.a < 1.0) {
+      context.visitAncestorElements((Element element) {
+        final Widget ancestor = element.widget;
+        Color? color;
+        if (ancestor is ColoredBox) {
+          color = ancestor.color;
+        } else if (ancestor is PhysicalModel) {
+          color = ancestor.color;
+        } else if (ancestor is PhysicalShape) {
+          color = ancestor.color;
+        } else if (ancestor is DecoratedBox &&
+            ancestor.position == DecorationPosition.background) {
+          final Decoration decoration = ancestor.decoration;
+          if (decoration is BoxDecoration) {
+            color = decoration.color;
+          } else if (decoration is ShapeDecoration) {
+            color = decoration.color;
+          }
+        }
+        if (color != null) fill = Color.alphaBlend(fill, color);
+        return fill.a < 1.0;
+      });
+    }
+    if (fill.a < 1.0) {
+      final bool dark =
+          MediaQuery.maybePlatformBrightnessOf(context) == Brightness.dark;
+      fill = Color.alphaBlend(
+        fill,
+        dark ? const Color(0xFF000000) : const Color(0xFFFFFFFF),
+      );
+    }
+    return fill;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final Color? backgroundColor = widget.backgroundColor;
+    Widget background(Widget child) => backgroundColor == null
+        ? child
+        : ColoredBox(color: backgroundColor, child: child);
+
+    final Widget child = KeyedSubtree(key: _childKey, child: widget.child);
+    if (!SecureRegion.isSupported) return background(child);
+
+    // An ObscuredRegion around this one hides what Flutter paints. The child
+    // is not among that, so it is hidden here instead, in the copy.
+    final ObscuringMethod? obscuring = ObscuringScope.methodOf(context);
+    final Widget content = obscuring == null
+        ? child
+        : Builder(
+            builder: (BuildContext context) => obscuring.build(context, child),
+          );
+
+    final Color? fill = defaultTargetPlatform == TargetPlatform.android
+        ? _resolveFill()
+        : null;
+    if (fill != _fill) {
+      _fill = fill;
+      _requestCapture();
+    }
+
+    return background(
+      Stack(
+        alignment: Alignment.topLeft,
+        fit: StackFit.passthrough,
+        children: <Widget>[
+          Positioned.fill(
+            child: ExcludeSemantics(
+              child: IgnorePointer(
+                child: _SecureSurface(
+                  fill: fill,
+                  onCreated: _handleViewCreated,
+                ),
+              ),
+            ),
+          ),
+          _SecureRegionContent(
+            key: _contentKey,
+            onChanged: _requestCapture,
+            child: content,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The native view that displays the copy of the child.
+class _SecureSurface extends StatelessWidget {
+  const _SecureSurface({required this.fill, required this.onCreated});
+
+  /// What the view shows until the first copy arrives; see
+  /// [_SecureRegionState._fill].
+  final Color? fill;
+  final PlatformViewCreatedCallback onCreated;
+
+  @override
+  Widget build(BuildContext context) {
+    final TextDirection layoutDirection =
+        Directionality.maybeOf(context) ?? TextDirection.ltr;
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      return UiKitView(
+        viewType: secureRegionViewType,
+        layoutDirection: layoutDirection,
+        hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+        onPlatformViewCreated: onCreated,
+      );
+    }
+    // Hybrid Composition keeps the native view in the Android view hierarchy.
+    // The other modes draw it into a Flutter texture, which would put the
+    // content straight back into the capturable Flutter surface.
+    return PlatformViewLink(
+      viewType: secureRegionViewType,
+      surfaceFactory:
+          (BuildContext context, PlatformViewController controller) {
+            return AndroidViewSurface(
+              controller: controller as AndroidViewController,
+              gestureRecognizers:
+                  const <Factory<OneSequenceGestureRecognizer>>{},
+              hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+            );
+          },
+      onCreatePlatformView: (PlatformViewCreationParams params) {
+        return PlatformViewsService.initExpensiveAndroidView(
+            id: params.id,
+            viewType: secureRegionViewType,
+            layoutDirection: layoutDirection,
+            creationParams: <String, Object?>{'background': fill?.toARGB32()},
+            creationParamsCodec: const StandardMessageCodec(),
+            onFocus: () => params.onFocusChanged(true),
+          )
+          ..addOnPlatformViewCreatedListener(params.onPlatformViewCreated)
+          ..addOnPlatformViewCreatedListener(onCreated)
+          ..create();
+      },
+    );
+  }
+}
+
+/// Lays out, hit tests and paints [child] as usual, but keeps what it paints
+/// out of the scene Flutter puts on screen.
+class _SecureRegionContent extends SingleChildRenderObjectWidget {
+  const _SecureRegionContent({
+    super.key,
+    required this.onChanged,
+    required Widget super.child,
+  });
+
+  /// Called during compositing whenever the child's appearance changed.
+  final VoidCallback onChanged;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderSecureRegionContent(onChanged: onChanged);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant _RenderSecureRegionContent renderObject,
+  ) {
+    renderObject.onChanged = onChanged;
+  }
+}
+
+class _RenderSecureRegionContent extends RenderProxyBox {
+  _RenderSecureRegionContent({required this.onChanged});
+
+  VoidCallback onChanged;
+
+  final LayerHandle<_SecureContentLayer> _contentLayer =
+      LayerHandle<_SecureContentLayer>();
+
+  // Keeps repaints of the surroundings from repainting (and re-copying) the
+  // child, and repaints of the child from repainting the surroundings.
+  @override
+  bool get isRepaintBoundary => true;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final _SecureContentLayer layer = _contentLayer.layer ??=
+        _SecureContentLayer();
+    layer.onChanged = _handleChanged;
+    context.pushLayer(layer, super.paint, offset);
+  }
+
+  void _handleChanged() => onChanged();
+
+  /// Rasterizes the child, or returns null when there is nothing to show yet.
+  Future<ui.Image?> toImage(double pixelRatio) async {
+    final _SecureContentLayer? layer = _contentLayer.layer;
+    if (layer == null || !attached || !hasSize || size.isEmpty) return null;
+    return layer.toImage(size, pixelRatio);
+  }
+
+  @override
+  void dispose() {
+    _contentLayer.layer = null;
+    super.dispose();
+  }
+}
+
+/// Holds everything the child paints.
+///
+/// The layer stays in the layer tree so the child keeps painting like any
+/// other widget, but it only hands its children to scenes built by [toImage].
+/// To the scene that goes on screen it contributes an empty layer.
+class _SecureContentLayer extends ContainerLayer {
+  VoidCallback? onChanged;
+  bool _capturing = false;
+
+  @override
+  void addToScene(ui.SceneBuilder builder) {
+    if (_capturing) {
+      addChildrenToScene(builder);
+      return;
+    }
+    // Having an engine layer lets the framework retain this layer while
+    // nothing below it changes, so this method is only reached when the child
+    // actually needs a new copy (or on first use).
+    engineLayer = builder.pushOffset(
+      0,
+      0,
+      oldLayer: engineLayer as ui.OffsetEngineLayer?,
+    );
+    builder.pop();
+    onChanged?.call();
+  }
+
+  Future<ui.Image> toImage(Size size, double pixelRatio) async {
+    final ui.SceneBuilder builder = ui.SceneBuilder();
+    builder.pushTransform(
+      Matrix4.diagonal3Values(pixelRatio, pixelRatio, 1).storage,
+    );
+    final ui.Scene scene;
+    _capturing = true;
+    try {
+      scene = buildScene(builder);
+    } finally {
+      _capturing = false;
+    }
+    try {
+      return await scene.toImage(
+        (size.width * pixelRatio).ceil(),
+        (size.height * pixelRatio).ceil(),
+      );
+    } finally {
+      scene.dispose();
+    }
+  }
+}

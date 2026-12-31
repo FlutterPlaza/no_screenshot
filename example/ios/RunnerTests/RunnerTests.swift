@@ -146,3 +146,243 @@ final class HostWindowTests: XCTestCase {
         XCTAssertEqual(try reportedProtection(), false)
     }
 }
+
+@MainActor
+final class SecureRegionViewTests: XCTestCase {
+    private var window: UIWindow!
+
+    override func setUp() {
+        super.setUp()
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
+        if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
+            window.windowScene = scene
+        }
+        window.backgroundColor = .green
+        window.isHidden = false
+    }
+
+    override func tearDown() {
+        window.isHidden = true
+        window = nil
+        super.tearDown()
+    }
+
+    /// `count` premultiplied RGBA pixels of opaque red.
+    private func redPixels(_ count: Int) -> Data {
+        Data((0..<count).flatMap { _ in [UInt8(255), 0, 0, 255] })
+    }
+
+    /// The RGBA color of `image` at a point, in points from the top left.
+    private func color(of image: UIImage, at point: CGPoint) -> [UInt8] {
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let context = CGContext(
+            data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        UIGraphicsPushContext(context)
+        // Core Graphics contexts start bottom-up; flip to match UIKit.
+        context.translateBy(x: 0, y: 1)
+        context.scaleBy(x: 1, y: -1)
+        image.draw(at: CGPoint(x: -point.x, y: -point.y))
+        UIGraphicsPopContext()
+        return pixel
+    }
+
+    /// What the window draws when asked to render its own layers: everything
+    /// that is on screen, secure or not.
+    private func onScreen() -> UIImage {
+        UIGraphicsImageRenderer(bounds: window.bounds).image { context in
+            window.layer.render(in: context.cgContext)
+        }
+    }
+
+    /// What a snapshot of the window contains: secure layers are left out.
+    private func captured() -> UIImage {
+        UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+    }
+
+    func testImageIsShownButLeftOutOfSnapshots() {
+        let view = SecureRegionView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        window.addSubview(view)
+        // An unprotected neighbour, to prove the rest of the window is captured.
+        let neighbour = UIView(frame: CGRect(x: 100, y: 0, width: 100, height: 100))
+        neighbour.backgroundColor = .blue
+        window.addSubview(neighbour)
+
+        XCTAssertTrue(view.show(pixels: redPixels(100 * 100), width: 100, height: 100, pixelRatio: 1))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+
+        XCTAssertTrue(view.isProtected)
+        XCTAssertEqual(color(of: onScreen(), at: CGPoint(x: 50, y: 50)), [255, 0, 0, 255])
+        let capture = captured()
+        XCTAssertEqual(color(of: capture, at: CGPoint(x: 50, y: 50)), [0, 255, 0, 255])
+        XCTAssertEqual(color(of: capture, at: CGPoint(x: 150, y: 50)), [0, 0, 255, 255])
+    }
+
+    func testImageKeepsItsNaturalSize() {
+        let view = SecureRegionView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        window.addSubview(view)
+
+        XCTAssertTrue(view.show(pixels: redPixels(60 * 40), width: 60, height: 40, pixelRatio: 2))
+
+        XCTAssertEqual(view.imageLayer.frame, CGRect(x: 0, y: 0, width: 30, height: 20))
+    }
+
+    func testMalformedUpdatesChangeNothing() {
+        let view = SecureRegionView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+
+        XCTAssertFalse(view.show(pixels: redPixels(9), width: 10, height: 10, pixelRatio: 1))
+        XCTAssertFalse(view.show(pixels: redPixels(100), width: 0, height: 10, pixelRatio: 1))
+        XCTAssertFalse(view.show(pixels: redPixels(100), width: 10, height: 10, pixelRatio: 0))
+
+        XCTAssertNil(view.imageLayer.contents)
+    }
+
+    func testTouchesPassThrough() {
+        let view = SecureRegionView(frame: window.bounds)
+        window.addSubview(view)
+
+        XCTAssertNil(view.hitTest(CGPoint(x: 50, y: 50), with: nil))
+    }
+
+    func testUpdateCallShowsThePixelsDartSends() {
+        let messenger = RecordingMessenger()
+        let platformView = SecureRegionPlatformView(frame: .zero, viewId: 7, messenger: messenger)
+        let codec = FlutterStandardMethodCodec.sharedInstance()
+
+        let reply = messenger.send(codec.encode(FlutterMethodCall(
+            methodName: "update",
+            arguments: [
+                "width": 4, "height": 2, "pixelRatio": 2.0,
+                "pixels": FlutterStandardTypedData(bytes: redPixels(8)),
+            ]
+        )), on: "com.flutterplaza.no_screenshot/secure_region/7")
+
+        XCTAssertNil(codec.decodeEnvelope(reply!) as? FlutterError)
+        XCTAssertNotNil(platformView.secureView.imageLayer.contents)
+        XCTAssertEqual(platformView.secureView.imageLayer.frame.size, CGSize(width: 2, height: 1))
+    }
+
+    func testUpdateCallRejectsIncompleteArguments() {
+        let messenger = RecordingMessenger()
+        let platformView = SecureRegionPlatformView(frame: .zero, viewId: 8, messenger: messenger)
+        let codec = FlutterStandardMethodCodec.sharedInstance()
+
+        let reply = messenger.send(codec.encode(FlutterMethodCall(
+            methodName: "update",
+            arguments: ["width": 4, "height": 2]
+        )), on: "com.flutterplaza.no_screenshot/secure_region/8")
+
+        XCTAssertEqual((codec.decodeEnvelope(reply!) as? FlutterError)?.code, "invalid_arguments")
+        XCTAssertNil(platformView.secureView.imageLayer.contents)
+    }
+
+    func testClearStopsShowingTheImage() {
+        let view = SecureRegionView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        window.addSubview(view)
+        XCTAssertTrue(view.show(pixels: redPixels(100 * 100), width: 100, height: 100, pixelRatio: 1))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+        XCTAssertEqual(color(of: onScreen(), at: CGPoint(x: 50, y: 50)), [255, 0, 0, 255])
+
+        view.clear()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+
+        // What is behind the view shows through again.
+        XCTAssertNil(view.imageLayer.contents)
+        XCTAssertEqual(color(of: onScreen(), at: CGPoint(x: 50, y: 50)), [0, 255, 0, 255])
+    }
+
+    func testClearCallEmptiesTheView() {
+        let messenger = RecordingMessenger()
+        let platformView = SecureRegionPlatformView(frame: .zero, viewId: 9, messenger: messenger)
+        let codec = FlutterStandardMethodCodec.sharedInstance()
+        XCTAssertTrue(platformView.secureView.show(pixels: redPixels(8), width: 4, height: 2, pixelRatio: 2))
+
+        // Dart sends the fill color Android needs along with every call.
+        let reply = messenger.send(codec.encode(FlutterMethodCall(
+            methodName: "clear",
+            arguments: ["background": NSNull()]
+        )), on: "com.flutterplaza.no_screenshot/secure_region/9")
+
+        XCTAssertNotNil(reply)
+        XCTAssertNil(codec.decodeEnvelope(reply!) as? FlutterError)
+        XCTAssertNil(platformView.secureView.imageLayer.contents)
+    }
+
+    func testImageLeavesTheScreenWhileTheAppIsInTheBackground() {
+        let notifications = NotificationCenter()
+        let view = SecureRegionView(
+            frame: CGRect(x: 0, y: 0, width: 100, height: 100), notifications: notifications
+        )
+        window.addSubview(view)
+        XCTAssertTrue(view.show(pixels: redPixels(100 * 100), width: 100, height: 100, pixelRatio: 1))
+
+        notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+
+        // Gone before Dart has had a chance to react.
+        XCTAssertEqual(color(of: onScreen(), at: CGPoint(x: 50, y: 50)), [0, 255, 0, 255])
+
+        notifications.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+
+        XCTAssertEqual(color(of: onScreen(), at: CGPoint(x: 50, y: 50)), [255, 0, 0, 255])
+    }
+
+    func testImageIsBackOnceTheAppIsActiveAgain() {
+        let notifications = NotificationCenter()
+        let view = SecureRegionView(frame: .zero, notifications: notifications)
+
+        notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertTrue(view.imageLayer.isHidden)
+        notifications.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+
+        XCTAssertFalse(view.imageLayer.isHidden)
+    }
+
+    func testUnknownCallsAreNotImplemented() {
+        let messenger = RecordingMessenger()
+        let platformView = SecureRegionPlatformView(frame: .zero, viewId: 10, messenger: messenger)
+        let codec = FlutterStandardMethodCodec.sharedInstance()
+        XCTAssertTrue(platformView.secureView.show(pixels: redPixels(8), width: 4, height: 2, pixelRatio: 2))
+
+        let reply = messenger.send(codec.encode(FlutterMethodCall(
+            methodName: "reveal",
+            arguments: nil
+        )), on: "com.flutterplaza.no_screenshot/secure_region/10")
+
+        // No reply data is how a channel says the method does not exist.
+        XCTAssertNil(reply)
+        XCTAssertNotNil(platformView.secureView.imageLayer.contents)
+    }
+}
+
+/// A binary messenger that delivers messages straight to the registered
+/// handler, standing in for the engine.
+private final class RecordingMessenger: NSObject, FlutterBinaryMessenger {
+    private var handlers: [String: FlutterBinaryMessageHandler] = [:]
+
+    /// Delivers `message` as if Dart had sent it and returns the reply.
+    func send(_ message: Data, on channel: String) -> Data? {
+        var reply: Data?
+        handlers[channel]?(message) { reply = $0 }
+        return reply
+    }
+
+    func send(onChannel channel: String, message: Data?) {}
+
+    func send(onChannel channel: String, message: Data?, binaryReply callback: FlutterBinaryReply? = nil) {}
+
+    func setMessageHandlerOnChannel(
+        _ channel: String,
+        binaryMessageHandler handler: FlutterBinaryMessageHandler? = nil
+    ) -> FlutterBinaryMessengerConnection {
+        handlers[channel] = handler
+        return 0
+    }
+
+    func cleanUpConnection(_ connection: FlutterBinaryMessengerConnection) {}
+}
