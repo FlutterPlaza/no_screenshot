@@ -27,6 +27,17 @@ class _Update {
   final Uint8List pixels;
 
   Color pixelAt(int x, int y) => _rgba(pixels, (y * width + x) * 4);
+
+  /// How many pixels of the copy are red.
+  int get redPixels => _countRed(pixels);
+}
+
+int _countRed(Uint8List bytes) {
+  int count = 0;
+  for (int i = 0; i < bytes.length; i += 4) {
+    if (bytes[i] > 200 && bytes[i + 1] < 60 && bytes[i + 2] < 60) count++;
+  }
+  return count;
 }
 
 Color _rgba(Uint8List bytes, int i) =>
@@ -72,6 +83,9 @@ class _FakeNativeViews {
   /// The `background` argument of each `clear` call.
   final List<int?> clears = <int?>[];
 
+  /// The view each `clear` call was for.
+  final List<int> clearedViews = <int>[];
+
   /// The name of every call that was answered, in the order they came.
   final List<String> calls = <String>[];
   final List<MethodChannel> _channels = <MethodChannel>[];
@@ -113,6 +127,7 @@ class _FakeNativeViews {
         case 'clear':
           if (failClears != null) throw failClears!;
           clears.add(arguments['background'] as int?);
+          clearedViews.add(viewId);
         default:
           fail('Unexpected call ${call.method}');
       }
@@ -225,11 +240,11 @@ Route<void> _coveringPage() => PageRouteBuilder<void>(
   pageBuilder: (_, _, _) => const ColoredBox(color: _blue),
 );
 
-/// The color Flutter itself puts on screen at [x], [y] of the fake screen.
+/// What Flutter itself puts on the fake screen, in RGBA.
 ///
 /// Platform views are not part of this image, just as they are not part of
 /// Flutter's own surface.
-Future<Color> _paintedByFlutter(WidgetTester tester, int x, int y) async {
+Future<Uint8List> _flutterScreen(WidgetTester tester) async {
   final RenderRepaintBoundary boundary = tester
       .renderObject<RenderRepaintBoundary>(find.byKey(_screenKey));
   final ByteData bytes = (await tester.runAsync<ByteData?>(() async {
@@ -240,7 +255,43 @@ Future<Color> _paintedByFlutter(WidgetTester tester, int x, int y) async {
       image.dispose();
     }
   }))!;
-  return _rgba(bytes.buffer.asUint8List(), (y * 200 + x) * 4);
+  return bytes.buffer.asUint8List();
+}
+
+/// The color Flutter itself puts on screen at [x], [y] of the fake screen.
+Future<Color> _paintedByFlutter(WidgetTester tester, int x, int y) async {
+  return _rgba(await _flutterScreen(tester), (y * 200 + x) * 4);
+}
+
+/// How many pixels of the fake screen Flutter itself paints red.
+Future<int> _redPaintedByFlutter(WidgetTester tester) async {
+  return _countRed(await _flutterScreen(tester));
+}
+
+/// A navigator whose pages fly their heroes, starting on [first].
+Widget _flyingPages(
+  WidgetTester tester,
+  GlobalKey<NavigatorState> navigator,
+  Route<void> first,
+) {
+  final HeroController heroes = HeroController();
+  addTearDown(heroes.dispose);
+  return _screen(
+    Navigator(
+      key: navigator,
+      observers: <NavigatorObserver>[heroes],
+      onGenerateRoute: (_) => first,
+    ),
+  );
+}
+
+/// A page with [child] in the corner [alignment] says, that takes 300 ms to
+/// appear.
+Route<void> _cornerPage(Alignment alignment, Widget child) {
+  return PageRouteBuilder<void>(
+    transitionDuration: const Duration(milliseconds: 300),
+    pageBuilder: (_, _, _) => Align(alignment: alignment, child: child),
+  );
 }
 
 void main() {
@@ -600,32 +651,38 @@ void main() {
         debugDefaultTargetPlatformOverride = null;
       });
 
-      testWidgets('copies nothing while the app is hidden', (
-        WidgetTester tester,
-      ) async {
-        debugDefaultTargetPlatformOverride = platform;
-        addTearDown(() => _showApp(tester));
-        final _FakeNativeViews native = _FakeNativeViews(tester);
+      for (final AppLifecycleState state in <AppLifecycleState>[
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+        AppLifecycleState.detached,
+      ]) {
+        testWidgets('copies nothing while the app is ${state.name}', (
+          WidgetTester tester,
+        ) async {
+          debugDefaultTargetPlatformOverride = platform;
+          addTearDown(() => _sendLifecycle(tester, AppLifecycleState.resumed));
+          final _FakeNativeViews native = _FakeNativeViews(tester);
 
-        // Built and painted while the app is in the background.
-        _hideApp(tester);
-        await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
-        await _forceFrame(tester);
-        await _settle(tester);
-        expect(native.created, hasLength(1));
-        expect(native.calls, isEmpty);
+          // Built and painted while the app is in the background.
+          await _sendLifecycle(tester, state);
+          await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+          await _forceFrame(tester);
+          await _settle(tester);
+          expect(native.created, hasLength(1));
+          expect(native.calls, isEmpty);
 
-        await tester.pumpWidget(_screen(SecureRegion(child: _box(_blue))));
-        await _forceFrame(tester);
-        await _settle(tester);
-        expect(native.calls, isEmpty);
+          await tester.pumpWidget(_screen(SecureRegion(child: _box(_blue))));
+          await _forceFrame(tester);
+          await _settle(tester);
+          expect(native.calls, isEmpty);
 
-        _showApp(tester);
-        await _settle(tester);
-        expect(native.calls, <String>['update']);
-        expect(native.updates.single.pixelAt(20, 15), _blue);
-        debugDefaultTargetPlatformOverride = null;
-      });
+          await _sendLifecycle(tester, AppLifecycleState.resumed);
+          await _settle(tester);
+          expect(native.calls, <String>['update']);
+          expect(native.updates.single.pixelAt(20, 15), _blue);
+          debugDefaultTargetPlatformOverride = null;
+        });
+      }
 
       testWidgets('waits for a frame before it copies a shown app', (
         WidgetTester tester,
@@ -777,31 +834,169 @@ void main() {
         debugDefaultTargetPlatformOverride = null;
       });
 
-      testWidgets('forgets the child while it is offstage', (
+      for (final (String how, Widget Function(bool, Widget) wrap)
+          in <(String, Widget Function(bool hidden, Widget child))>[
+            (
+              'offstage',
+              (bool hidden, Widget child) =>
+                  Offstage(offstage: hidden, child: child),
+            ),
+            (
+              'not visible',
+              (bool hidden, Widget child) => Visibility(
+                visible: !hidden,
+                maintainState: true,
+                child: child,
+              ),
+            ),
+            (
+              'see-through',
+              (bool hidden, Widget child) =>
+                  Opacity(opacity: hidden ? 0 : 1, child: child),
+            ),
+            (
+              'not the one a stack shows',
+              (bool hidden, Widget child) => IndexedStack(
+                index: hidden ? 1 : 0,
+                children: <Widget>[child, _box(_blue)],
+              ),
+            ),
+          ]) {
+        testWidgets('forgets the child while it is $how', (
+          WidgetTester tester,
+        ) async {
+          debugDefaultTargetPlatformOverride = platform;
+          final _FakeNativeViews native = _FakeNativeViews(tester);
+          Widget app({required bool hidden}) =>
+              _screen(wrap(hidden, SecureRegion(child: _box(_red))));
+
+          await tester.pumpWidget(app(hidden: false));
+          await _settle(tester);
+          expect(native.calls, <String>['update']);
+
+          await tester.pumpWidget(app(hidden: true));
+          await _settle(tester);
+          expect(native.created, hasLength(1));
+          expect(native.calls, <String>['update', 'clear']);
+
+          // Nothing about the child changed, and yet it has to be copied
+          // again.
+          await tester.pumpWidget(app(hidden: false));
+          await _settle(tester);
+          expect(native.calls, <String>['update', 'clear', 'update']);
+          expect(native.updates.last.pixelAt(20, 15), _red);
+          debugDefaultTargetPlatformOverride = null;
+        });
+      }
+
+      testWidgets('forgets the child while what it follows is gone', (
         WidgetTester tester,
       ) async {
         debugDefaultTargetPlatformOverride = platform;
         final _FakeNativeViews native = _FakeNativeViews(tester);
-        Widget app({required bool offstage}) => _screen(
-          Offstage(
-            offstage: offstage,
-            child: SecureRegion(child: _box(_red)),
+        final LayerLink link = LayerLink();
+        final ValueNotifier<bool> target = ValueNotifier<bool>(true);
+        final ValueNotifier<Color> color = ValueNotifier<Color>(_red);
+        addTearDown(target.dispose);
+        addTearDown(color.dispose);
+        // A bubble attached to something else on the page, as the options of
+        // a field and the details of a row are. The two are painted apart, as
+        // a row of a list and what is above the list are: each has its size
+        // from outside and a layer of its own, so one changes without
+        // anything being done to the other.
+        await tester.pumpWidget(
+          _screen(
+            SizedBox(
+              width: 200,
+              height: 200,
+              child: Stack(
+                children: <Widget>[
+                  Positioned(
+                    left: 0,
+                    top: 100,
+                    width: 40,
+                    height: 30,
+                    child: RepaintBoundary(
+                      child: ValueListenableBuilder<bool>(
+                        valueListenable: target,
+                        builder: (_, bool there, _) => there
+                            ? CompositedTransformTarget(
+                                link: link,
+                                child: _box(_green),
+                              )
+                            : _box(_green),
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    left: 0,
+                    top: 0,
+                    width: 40,
+                    height: 30,
+                    child: RepaintBoundary(
+                      child: CompositedTransformFollower(
+                        link: link,
+                        showWhenUnlinked: false,
+                        child: SecureRegion(
+                          child: ValueListenableBuilder<Color>(
+                            valueListenable: color,
+                            builder: (_, Color value, _) => _box(value),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
         );
-
-        await tester.pumpWidget(app(offstage: false));
         await _settle(tester);
         expect(native.calls, <String>['update']);
 
-        await tester.pumpWidget(app(offstage: true));
+        // With nothing to follow, the follower is left out of what Flutter
+        // draws, region and native view included. Nothing says so: the
+        // layers stay where they are.
+        target.value = false;
         await _settle(tester);
         expect(native.calls, <String>['update', 'clear']);
 
-        // Nothing about the child changed, and yet it has to be copied again.
-        await tester.pumpWidget(app(offstage: false));
+        // What the child turns into meanwhile is not copied...
+        color.value = _blue;
         await _settle(tester);
+        expect(native.calls, <String>['update', 'clear']);
+
+        // ...before the follower is drawn again, and then it is.
+        target.value = true;
+        await _settle(tester);
+        expect(native.created, hasLength(1));
         expect(native.calls, <String>['update', 'clear', 'update']);
-        expect(native.updates.last.pixelAt(20, 15), _red);
+        expect(native.updates.last.pixelAt(20, 15), _blue);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('is shown by a follower that needs nothing to follow', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+        final LayerLink link = LayerLink();
+
+        // Such a follower draws what is in it wherever it is told to when it
+        // has no target, so the region is on screen all along.
+        await tester.pumpWidget(
+          _screen(
+            CompositedTransformFollower(
+              link: link,
+              child: SecureRegion(child: _box(_red)),
+            ),
+          ),
+        );
+        await _settle(tester);
+        await tester.pump();
+        await _settle(tester);
+        expect(native.calls, <String>['update']);
+        expect(native.updates.single.pixelAt(20, 15), _red);
         debugDefaultTargetPlatformOverride = null;
       });
 
@@ -907,15 +1102,645 @@ void main() {
       ) async {
         debugDefaultTargetPlatformOverride = platform;
         final _FakeNativeViews native = _FakeNativeViews(tester);
+        Widget app(Color color) => _screen(
+          SecureRegion(
+            child: Padding(
+              padding: const EdgeInsets.all(10),
+              child: SecureRegion(
+                backgroundColor: _blue,
+                child: _box(color, width: 20, height: 10),
+              ),
+            ),
+          ),
+        );
 
+        await tester.pumpWidget(app(_red));
+        await _settle(tester);
+
+        // The region inside has a native view like any other, but nothing is
+        // put in it: that view is itself inside the other region, which
+        // could not have copied it. The other region shows everything.
+        expect(native.created, hasLength(2));
+        final Object? outer = native.created.first['id'];
+        Set<Object?> viewsShowing() => <Object?>{
+          for (final _Update update in native.updates) update.viewId,
+        };
+        expect(viewsShowing(), <Object?>{outer});
+        final _Update update = native.updates.last;
+        expect((update.width, update.height), (40, 30));
+        expect(update.pixelAt(5, 5), _transparent);
+        expect(update.pixelAt(20, 15), _red);
+        expect(await _redPaintedByFlutter(tester), 0);
+
+        // The region inside changes, and the one around it copies.
+        await tester.pumpWidget(app(_green));
+        await _settle(tester);
+        expect(viewsShowing(), <Object?>{outer});
+        expect(native.clears, isEmpty);
+        expect(native.updates.last.pixelAt(20, 15), _green);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('keeps a region inside it in pictures of its child', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+        final GlobalKey part = GlobalKey();
+        Widget app(Color color) => _screen(
+          SecureRegion(
+            child: RepaintBoundary(
+              key: part,
+              child: Padding(
+                padding: const EdgeInsets.all(10),
+                child: SecureRegion(child: _box(color, width: 20, height: 10)),
+              ),
+            ),
+          ),
+        );
+
+        await tester.pumpWidget(app(_red));
+        await _settle(tester);
+        // Two changes in a row: the copy of the first is still being made
+        // when the second is painted, so that one is copied later.
+        await tester.pumpWidget(app(_blue));
+        await tester.pumpWidget(app(_red));
+
+        // Meanwhile the app takes a picture of some of its own widgets, to
+        // share it, say. From inside a region that is the app's business,
+        // and the region in there is part of the picture like the rest.
+        final RenderRepaintBoundary boundary = tester
+            .renderObject<RenderRepaintBoundary>(find.byKey(part));
+        final ByteData picture = (await tester.runAsync<ByteData?>(() async {
+          final image = await boundary.toImage();
+          try {
+            return await image.toByteData();
+          } finally {
+            image.dispose();
+          }
+        }))!;
+        expect(_rgba(picture.buffer.asUint8List(), (15 * 40 + 20) * 4), _red);
+
+        // The copy made after that is of the whole child, as ever.
+        await _settle(tester);
+        expect(native.updates.last.viewId, native.created.first['id']);
+        expect(native.updates.last.pixelAt(20, 15), _red);
+        expect(native.updates.last.pixelAt(5, 5), _transparent);
+        expect(await _redPaintedByFlutter(tester), 0);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('follows a region into another one and out again', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+        final GlobalKey key = GlobalKey();
+        final Widget region = SecureRegion(
+          key: key,
+          child: _box(_red, width: 20, height: 10),
+        );
+
+        await tester.pumpWidget(_screen(region));
+        await _settle(tester);
+        final Object? own = native.created.single['id'];
+        expect(native.updates.single.viewId, own);
+
+        // Inside another region its child is part of what that one shows,
+        // and its own view, which is no longer on screen, is emptied.
         await tester.pumpWidget(
           _screen(
             SecureRegion(
-              child: Padding(
-                padding: const EdgeInsets.all(10),
-                child: SecureRegion(
-                  backgroundColor: _blue,
-                  child: _box(_red, width: 20, height: 10),
+              child: Padding(padding: const EdgeInsets.all(10), child: region),
+            ),
+          ),
+        );
+        await _settle(tester);
+        expect(native.created, hasLength(2));
+        final Object? other = native.created.last['id'];
+        expect(native.clearedViews, <Object?>[own]);
+        expect(native.updates.last.viewId, other);
+        expect(native.updates.last.pixelAt(5, 5), _transparent);
+        expect(native.updates.last.pixelAt(20, 15), _red);
+        expect(await _redPaintedByFlutter(tester), 0);
+
+        // On its own again, it shows its child itself.
+        await tester.pumpWidget(_screen(region));
+        await _settle(tester);
+        expect(native.created, hasLength(2));
+        expect(native.updates.last.viewId, own);
+        expect(native.updates.last.pixelAt(10, 5), _red);
+        expect(await _redPaintedByFlutter(tester), 0);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      for (final bool belowFollower in <bool>[false, true]) {
+        testWidgets('takes in a region that arrives as it was painted'
+            '${belowFollower ? ', below a follower' : ''}', (
+          WidgetTester tester,
+        ) async {
+          debugDefaultTargetPlatformOverride = platform;
+          final _FakeNativeViews native = _FakeNativeViews(tester);
+          final LayerLink link = LayerLink();
+          final GlobalKey key = GlobalKey();
+          // The same size and the same place wherever it goes: nothing asks
+          // for it to be painted again when it moves.
+          final Widget region = SizedBox(
+            width: 20,
+            height: 10,
+            child: SecureRegion(
+              key: key,
+              child: _box(_red, width: 20, height: 10),
+            ),
+          );
+          Widget inside(Color neighbour) => _screen(
+            SecureRegion(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  if (belowFollower)
+                    CompositedTransformFollower(link: link, child: region)
+                  else
+                    region,
+                  _box(neighbour, width: 20, height: 10),
+                ],
+              ),
+            ),
+          );
+
+          await tester.pumpWidget(_screen(region));
+          await _settle(tester);
+          final Object? own = native.created.single['id'];
+          expect(native.updates.last.viewId, own);
+
+          await tester.pumpWidget(inside(_blue));
+          await _settle(tester);
+          final Object? other = native.created.last['id'];
+          expect(native.updates.last.viewId, other);
+          expect(native.updates.last.pixelAt(10, 5), _red);
+          expect(native.updates.last.pixelAt(30, 5), _blue);
+
+          // And in every copy after that, whatever makes the outer region
+          // take one.
+          await tester.pumpWidget(inside(_transparent));
+          await _settle(tester);
+          expect(native.updates.last.viewId, other);
+          expect(native.updates.last.pixelAt(10, 5), _red);
+          expect(native.updates.last.pixelAt(30, 5), _transparent);
+          expect(await _redPaintedByFlutter(tester), 0);
+          expect(tester.takeException(), isNull);
+          debugDefaultTargetPlatformOverride = null;
+        });
+      }
+
+      for (final bool copiedFirst in <bool>[false, true]) {
+        testWidgets('keeps a region off the screen that leaves as it was '
+            'painted${copiedFirst ? ', and is copied before the frame' : ''}', (
+          WidgetTester tester,
+        ) async {
+          debugDefaultTargetPlatformOverride = platform;
+          final _FakeNativeViews native = _FakeNativeViews(tester);
+          final GlobalKey key = GlobalKey();
+          final Widget region = SizedBox(
+            width: 20,
+            height: 10,
+            child: SecureRegion(
+              key: key,
+              child: _box(_red, width: 20, height: 10),
+            ),
+          );
+
+          await tester.pumpWidget(_screen(SecureRegion(child: region)));
+          await _settle(tester);
+          final Object? outer = native.created.first['id'];
+          final Object? own = native.created.last['id'];
+          expect(native.updates.last.viewId, outer);
+          expect(native.updates.last.pixelAt(10, 5), _red);
+
+          // What Flutter kept of it from the copies of the outer region is
+          // the child itself. On its own, none of that may be put on screen.
+          if (copiedFirst) {
+            // A frame that is painted and not shown, as before an app's
+            // first one: the region is copied, for its own view now, before
+            // Flutter puts together what goes on screen.
+            await tester.pumpWidget(_screen(region), phase: EnginePhase.paint);
+            await _settleWithoutFrames(tester);
+            await tester.pump();
+          } else {
+            await tester.pumpWidget(_screen(region));
+          }
+          expect(await _redPaintedByFlutter(tester), 0);
+          await _settle(tester);
+          expect(await _redPaintedByFlutter(tester), 0);
+          expect(native.updates.last.viewId, own);
+          expect(native.updates.last.pixelAt(10, 5), _red);
+          debugDefaultTargetPlatformOverride = null;
+        });
+      }
+
+      testWidgets('keeps a region out of a picture it leaves into', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        _FakeNativeViews(tester);
+        final SnapshotController snapshot = SnapshotController(
+          allowSnapshotting: true,
+        );
+        addTearDown(snapshot.dispose);
+        final GlobalKey key = GlobalKey();
+        final Widget region = SizedBox(
+          width: 20,
+          height: 10,
+          child: SecureRegion(
+            key: key,
+            child: _box(_red, width: 20, height: 10),
+          ),
+        );
+
+        await tester.pumpWidget(_screen(SecureRegion(child: region)));
+        await _settle(tester);
+
+        // Out of the outer region and straight into something that draws a
+        // picture of what is in it: the layers of the region are taken from
+        // one to the other without ever being in the tree in between.
+        await tester.pumpWidget(
+          _screen(
+            SnapshotWidget(
+              controller: snapshot,
+              mode: SnapshotMode.forced,
+              child: region,
+            ),
+          ),
+        );
+        expect(await _redPaintedByFlutter(tester), 0);
+        await _settle(tester);
+        expect(await _redPaintedByFlutter(tester), 0);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('shows a region inside it again after a snapshot', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+        final SnapshotController snapshot = SnapshotController();
+        addTearDown(snapshot.dispose);
+        // What a transition does to the page it moves: it draws a picture of
+        // it for as long as it lasts, and the page itself after that.
+        await tester.pumpWidget(
+          _screen(
+            SecureRegion(
+              child: SnapshotWidget(
+                controller: snapshot,
+                mode: SnapshotMode.forced,
+                child: Padding(
+                  padding: const EdgeInsets.all(10),
+                  child: SecureRegion(child: _box(_red, width: 20, height: 10)),
+                ),
+              ),
+            ),
+          ),
+        );
+        await _settle(tester);
+        final Object? outer = native.created.first['id'];
+        expect(native.updates.last.viewId, outer);
+        expect(native.updates.last.pixelAt(20, 15), _red);
+
+        // The picture is taken away from the outer region, where the inner
+        // one is on its own and gives nothing.
+        snapshot.allowSnapshotting = true;
+        await _settle(tester);
+        expect(native.updates.last.viewId, outer);
+        expect(native.updates.last.redPixels, 0);
+        expect(await _redPaintedByFlutter(tester), 0);
+
+        snapshot.allowSnapshotting = false;
+        await _settle(tester);
+        expect(native.updates.last.viewId, outer);
+        expect(native.updates.last.pixelAt(20, 15), _red);
+        expect(await _redPaintedByFlutter(tester), 0);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('lets what is outside follow a target in its child', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+        final LayerLink link = LayerLink();
+        // The handles of a selection, the options of a field: they are in
+        // an overlay and follow something in the child.
+        await tester.pumpWidget(
+          _screen(
+            Stack(
+              children: <Widget>[
+                Positioned(
+                  left: 50,
+                  top: 70,
+                  child: SecureRegion(
+                    child: CompositedTransformTarget(
+                      link: link,
+                      child: _box(_red),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  left: 0,
+                  top: 0,
+                  child: CompositedTransformFollower(
+                    link: link,
+                    showWhenUnlinked: false,
+                    offset: const Offset(0, 30),
+                    child: _box(_blue, width: 10, height: 10),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+        await _settle(tester);
+
+        expect(tester.takeException(), isNull);
+        expect(native.updates.last.pixelAt(20, 15), _red);
+        // Right below the child, wherever that is.
+        expect(await _paintedByFlutter(tester, 55, 105), _blue);
+        expect(await _redPaintedByFlutter(tester), 0);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('leaves a region its own view where an overlay paints it', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+        final OverlayPortalController portal = OverlayPortalController()
+          ..show();
+        // A menu opened from inside a region, with a region of its own
+        // around what it shows: the widget of that region is inside the
+        // first one, but the overlay paints it, somewhere else.
+        late final OverlayEntry entry;
+        addTearDown(
+          () => entry
+            ..remove()
+            ..dispose(),
+        );
+        entry = OverlayEntry(
+          builder: (BuildContext context) => Align(
+            alignment: Alignment.topLeft,
+            child: SecureRegion(
+              child: OverlayPortal(
+                controller: portal,
+                overlayChildBuilder: (BuildContext context) => Positioned(
+                  left: 100,
+                  top: 100,
+                  child: SecureRegion(child: _box(_red)),
+                ),
+                child: _box(_blue),
+              ),
+            ),
+          ),
+        );
+
+        await tester.pumpWidget(
+          _screen(Overlay(initialEntries: <OverlayEntry>[entry])),
+        );
+        await _settle(tester);
+
+        expect(native.created, hasLength(2));
+        expect(await _redPaintedByFlutter(tester), 0);
+        final Map<int, _Update> shown = <int, _Update>{
+          for (final _Update update in native.updates) update.viewId: update,
+        };
+        expect(shown, hasLength(2));
+        expect(shown[native.created.first['id']]!.pixelAt(20, 15), _blue);
+        expect(shown[native.created.last['id']]!.pixelAt(20, 15), _red);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('keeps a hero in its child from flying in the open', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+        final GlobalKey<NavigatorState> navigator = GlobalKey<NavigatorState>();
+        Route<void> page(Alignment alignment) => _cornerPage(
+          alignment,
+          SecureRegion(
+            child: Hero(tag: 'secret', child: _box(_red)),
+          ),
+        );
+
+        await tester.pumpWidget(
+          _flyingPages(tester, navigator, page(Alignment.topLeft)),
+        );
+        await _settle(tester);
+        expect(await _redPaintedByFlutter(tester), 0);
+
+        // A hero flies in the overlay of the navigator, above the pages and
+        // outside whatever is around it on either of them.
+        navigator.currentState!.push(page(Alignment.bottomRight));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 150));
+        expect(await _redPaintedByFlutter(tester), 0);
+
+        await tester.pumpAndSettle();
+        await _settle(tester);
+        expect(await _redPaintedByFlutter(tester), 0);
+        // It stayed where it was, and is shown there.
+        expect(native.created, hasLength(2));
+        expect(native.updates.last.viewId, native.created.last['id']);
+        expect(native.updates.last.pixelAt(20, 15), _red);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('protects a hero that flies with the region in it', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+        final GlobalKey<NavigatorState> navigator = GlobalKey<NavigatorState>();
+        Route<void> page(Alignment alignment) => _cornerPage(
+          alignment,
+          Hero(
+            tag: 'secret',
+            child: SecureRegion(child: _box(_red)),
+          ),
+        );
+
+        await tester.pumpWidget(
+          _flyingPages(tester, navigator, page(Alignment.topLeft)),
+        );
+        await _settle(tester);
+        final int atRest = native.created.length;
+
+        navigator.currentState!.push(page(Alignment.bottomRight));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 150));
+        await _settle(tester);
+
+        // What flies is another region around the same child, with a native
+        // view of its own that is given the child to show.
+        expect(await _redPaintedByFlutter(tester), 0);
+        final Set<Object?> before = <Object?>{
+          for (final Map<Object?, Object?> view in native.created.take(atRest))
+            view['id'],
+        };
+        final Iterable<_Update> inFlight = native.updates.where(
+          (_Update update) => !before.contains(update.viewId),
+        );
+        expect(inFlight, isNotEmpty);
+        expect(inFlight.last.pixelAt(20, 15), _red);
+
+        await tester.pumpAndSettle();
+        await _settle(tester);
+        expect(await _redPaintedByFlutter(tester), 0);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('survives a follower in its child', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+        final LayerLink link = LayerLink();
+
+        // On every frame Flutter asks the layers what the status bar should
+        // look like. A follower can only answer once it has been drawn, and
+        // in a region that is in the copy made after the frame.
+        await tester.pumpWidget(
+          _screen(
+            SecureRegion(
+              child: AnnotatedRegion<String>(
+                value: 'dark icons',
+                child: SizedBox(
+                  width: 60,
+                  height: 40,
+                  child: Stack(
+                    children: <Widget>[
+                      CompositedTransformTarget(link: link, child: _box(_blue)),
+                      RepaintBoundary(
+                        child: CompositedTransformFollower(
+                          link: link,
+                          child: _box(_red, width: 10, height: 10),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        expect(tester.takeException(), isNull);
+        await _settle(tester);
+        expect(tester.takeException(), isNull);
+        expect(native.updates.last.pixelAt(5, 5), _red);
+        expect(native.updates.last.pixelAt(30, 5), _blue);
+
+        // Once the follower has been drawn it can answer, and the answer of
+        // what is around it is found again.
+        final ContainerLayer screen =
+            tester.binding.renderViews.single.debugLayer!;
+        expect(screen.find<String>(const Offset(50, 35)), 'dark icons');
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('lets Flutter find what its child says about the page', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        _FakeNativeViews(tester);
+
+        // The way an app bar says which color the status bar icons take.
+        await tester.pumpWidget(
+          _screen(
+            SecureRegion(
+              child: AnnotatedRegion<String>(
+                value: 'dark icons',
+                child: _box(_red),
+              ),
+            ),
+          ),
+        );
+        await _settle(tester);
+
+        final ContainerLayer screen =
+            tester.binding.renderViews.single.debugLayer!;
+        expect(screen.find<String>(const Offset(20, 15)), 'dark icons');
+        expect(screen.find<String>(const Offset(120, 15)), isNull);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('leaves a child that is too large empty, and says so once', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+        // 40 x 30 as a screen with that many pixels to the point shows it.
+        Widget app(double pixelRatio, Color color) => MediaQuery(
+          data: MediaQueryData(devicePixelRatio: pixelRatio),
+          child: _screen(SecureRegion(child: _box(color))),
+        );
+
+        // 20 000 pixels wide.
+        await tester.pumpWidget(app(500, _red));
+        await _settle(tester);
+        expect(native.calls, isEmpty);
+        expect(
+          tester.takeException(),
+          isA<FlutterError>().having(
+            (FlutterError error) => error.message,
+            'message',
+            allOf(contains('20000 x 15000'), contains('16384')),
+          ),
+        );
+
+        // Still too large: nothing more to say.
+        await tester.pumpWidget(app(500, _blue));
+        await _settle(tester);
+        expect(native.calls, isEmpty);
+        expect(tester.takeException(), isNull);
+
+        await tester.pumpWidget(app(1, _blue));
+        await _settle(tester);
+        expect(native.calls, <String>['update']);
+        expect(native.updates.single.pixelAt(20, 15), _blue);
+
+        // 4 800 x 3 600: short enough either way, and too many pixels. What
+        // the view shows is not the child any more, so it goes.
+        await tester.pumpWidget(app(120, _blue));
+        await _settle(tester);
+        expect(native.calls, <String>['update', 'clear']);
+        expect(
+          tester.takeException(),
+          isA<FlutterError>().having(
+            (FlutterError error) => error.message,
+            'message',
+            contains('4800 x 3600'),
+          ),
+        );
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('has no limit for a region that is part of another', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+        // A row of a list in a region, itself a region, and far longer than
+        // a copy can be. The copy is of what the list shows of it.
+        await tester.pumpWidget(
+          _screen(
+            SecureRegion(
+              child: SizedBox(
+                width: 40,
+                height: 30,
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: SecureRegion(
+                    child: _box(_red, width: 20000, height: 30),
+                  ),
                 ),
               ),
             ),
@@ -923,14 +1748,115 @@ void main() {
         );
         await _settle(tester);
 
-        // One native view, showing everything: a view of its own is something
-        // the region around it could not have copied.
-        expect(native.created, hasLength(1));
-        final _Update update = native.updates.single;
-        expect((update.width, update.height), (40, 30));
-        expect(update.pixelAt(5, 5), _transparent);
-        expect(update.pixelAt(20, 15), _red);
-        expect(await _paintedByFlutter(tester, 20, 15), _green);
+        expect(tester.takeException(), isNull);
+        expect(native.updates.last.viewId, native.created.first['id']);
+        expect(native.updates.last.width, 40);
+        expect(native.updates.last.height, 30);
+        expect(native.updates.last.pixelAt(39, 29), _red);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      for (final String side in <String>['wide', 'high']) {
+        testWidgets('copies a child as $side as a copy can be, and no more', (
+          WidgetTester tester,
+        ) async {
+          debugDefaultTargetPlatformOverride = platform;
+          final _FakeNativeViews native = _FakeNativeViews(tester);
+          // At 8 192 pixels to the point, one pixel across and [points] long.
+          const double pixel = 1 / 8192;
+          Widget app(double points) => MediaQuery(
+            data: const MediaQueryData(devicePixelRatio: 8192),
+            child: _screen(
+              SecureRegion(
+                child: side == 'wide'
+                    ? _box(_red, width: points, height: pixel)
+                    : _box(_red, width: pixel, height: points),
+              ),
+            ),
+          );
+
+          // 16 385 pixels.
+          await tester.pumpWidget(app(2 + pixel));
+          await _settle(tester);
+          expect(native.calls, isEmpty);
+          expect(tester.takeException(), isA<FlutterError>());
+
+          // 16 384 pixels.
+          await tester.pumpWidget(app(2));
+          await _settle(tester);
+          expect(native.calls, <String>['update']);
+          final _Update update = native.updates.single;
+          expect((
+            update.width,
+            update.height,
+          ), side == 'wide' ? (16384, 1) : (1, 16384));
+          debugDefaultTargetPlatformOverride = null;
+        });
+      }
+
+      testWidgets('copies the child into a view that replaces the first', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+
+        await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+        await _settle(tester);
+        expect(native.updates.single.viewId, native.created.single['id']);
+
+        // A background goes around everything the region is made of, native
+        // view included: that one is made anew. The child is kept as it is,
+        // so nothing else asks for a copy.
+        await tester.pumpWidget(
+          _screen(SecureRegion(backgroundColor: _blue, child: _box(_red))),
+        );
+        await _settle(tester);
+        expect(native.created, hasLength(2));
+        expect(native.updates.last.viewId, native.created.last['id']);
+        expect(native.updates.last.pixelAt(20, 15), _red);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('tells accessibility about the child, not the native view', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        _FakeNativeViews(tester);
+        final SemanticsHandle semantics = tester.ensureSemantics();
+
+        await tester.pumpWidget(
+          _screen(
+            SecureRegion(
+              child: Semantics(label: 'Balance', child: _box(_red)),
+            ),
+          ),
+        );
+        await _settle(tester);
+
+        expect(find.bySemanticsLabel('Balance'), findsOneWidget);
+        // A native view that shows a picture has nothing to say, and would
+        // only be one more stop on the way through the page.
+        final List<int> platformViews = <int>[];
+        void visit(SemanticsNode node) {
+          final int? id = node.platformViewId;
+          if (id != null) platformViews.add(id);
+          node.visitChildren((SemanticsNode child) {
+            visit(child);
+            return true;
+          });
+        }
+
+        visit(
+          tester
+              .binding
+              .renderViews
+              .single
+              .owner!
+              .semanticsOwner!
+              .rootSemanticsNode!,
+        );
+        expect(platformViews, isEmpty);
+        semantics.dispose();
         debugDefaultTargetPlatformOverride = null;
       });
 

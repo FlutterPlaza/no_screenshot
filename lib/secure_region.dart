@@ -67,10 +67,19 @@ import 'package:no_screenshot/src/obscuring_scope.dart';
 ///    into view. Use it for content that is static or changes occasionally,
 ///    not for animations or video.
 ///  * The child is clipped to its own bounds, and must not contain platform
-///    views or textures. A [SecureRegion] inside another one is simply part
-///    of it.
-///  * Overlays the child opens elsewhere (menus, tooltips, text selection
-///    handles) are ordinary Flutter content and are not protected.
+///    views, textures, or an `Overlay` or `Navigator` of its own. A
+///    [SecureRegion] inside another one is simply part of it. A copy cannot
+///    be larger than 16 384 pixels on a side or 16 777 216 pixels in all,
+///    counted in device pixels; a larger region stays empty and reports an
+///    error.
+///  * Only what the child paints in its own place is protected. What it has
+///    painted elsewhere is ordinary Flutter content: overlays it opens
+///    (menus, tooltips, text selection handles, the item being dragged out
+///    of a list), and `Ink` decorations, which the `Material` above paints.
+///    Put the region around the content of an overlay, and a `Material`
+///    inside the region, to protect those too.
+///  * A `Hero` inside the region does not fly: its flight would be painted
+///    above the page, in the open. Put the `Hero` around the region instead.
 ///  * iOS apps running on a Mac ("Designed for iPad") are shown normally but
 ///    not protected, like the rest of this plugin.
 class SecureRegion extends StatefulWidget {
@@ -105,6 +114,11 @@ class SecureRegion extends StatefulWidget {
   State<SecureRegion> createState() => _SecureRegionState();
 }
 
+/// The largest copy the native views take, in device pixels: along one side,
+/// and in all (64 MiB of RGBA).
+const int _maximumDimension = 16384;
+const int _maximumPixels = 16777216;
+
 class _SecureRegionState extends State<SecureRegion> {
   final GlobalKey _contentKey = GlobalKey(debugLabel: 'SecureRegion content');
 
@@ -132,6 +146,9 @@ class _SecureRegionState extends State<SecureRegion> {
 
   /// The last copy did not reach the native view.
   bool _copyFailed = false;
+
+  /// The child is too large to copy, and that has been reported.
+  bool _oversizeReported = false;
 
   /// The native view has no picture to show: it is new, or the last thing it
   /// was told was to forget the one it had.
@@ -254,6 +271,16 @@ class _SecureRegionState extends State<SecureRegion> {
         ?.findRenderObject();
     final bool painted =
         content is _RenderSecureRegionContent && content.isPainted;
+    if (content is _RenderSecureRegionContent && content.isBelowFollower) {
+      // A follower takes what is below it off the screen when it loses its
+      // leader, and puts it back when it finds one, without a layer being
+      // attached or detached. So this is looked at again after every frame.
+      _paintedCheckScheduled = true;
+      SchedulerBinding.instance.addPostFrameCallback(
+        (_) => _checkPainted(),
+        debugLabel: 'SecureRegion.painted',
+      );
+    }
     if (painted == _painted) return;
     _painted = painted;
     if (painted) {
@@ -262,9 +289,9 @@ class _SecureRegionState extends State<SecureRegion> {
       _requestCapture();
     } else {
       // Under another route, in a tab that is not selected, offstage: nobody
-      // sees the region now, and the child is not repainted until somebody
-      // does. By then it may look different, so the view must not come back
-      // showing what it shows now.
+      // sees the region now, and nothing says when the child changes until
+      // somebody does. By then it may look different, so the view must not
+      // come back showing what it shows now.
       _empty();
     }
   }
@@ -336,6 +363,30 @@ class _SecureRegionState extends State<SecureRegion> {
     final RenderObject? content = _contentKey.currentContext
         ?.findRenderObject();
     if (content is! _RenderSecureRegionContent) return;
+    // Only where this region is the one to show the child: inside another
+    // region it is that one's copy that counts, however large this child.
+    if (content.isPainted && content.isTooLargeAt(pixelRatio)) {
+      // Not even rasterized: the native view would refuse it, and before
+      // that it would have to be held in memory three times over.
+      _contentDirty = false;
+      _empty();
+      if (!_oversizeReported) {
+        _oversizeReported = true;
+        final Size size = content.size * pixelRatio;
+        _report(
+          FlutterError(
+            'A SecureRegion cannot show a child of '
+            '${size.width.ceil()} x ${size.height.ceil()} pixels. The '
+            'limit is $_maximumDimension pixels on a side and '
+            '$_maximumPixels pixels in all. The region stays empty.',
+          ),
+          StackTrace.current,
+          'while copying a SecureRegion into its secure surface',
+        );
+      }
+      return;
+    }
+    _oversizeReported = false;
 
     _captureRunning = true;
     _contentDirty = false;
@@ -446,13 +497,6 @@ class _SecureRegionState extends State<SecureRegion> {
 
     final Widget child = KeyedSubtree(key: _childKey, child: widget.child);
     if (!SecureRegion.isSupported) return background(child);
-    // Inside another region the child is kept out of captures already, and
-    // that region could not copy a native view belonging to this one.
-    if (_SecureRegionMarker.isAbove(context)) {
-      _channel = null;
-      _painted = false;
-      return background(child);
-    }
 
     // An ObscuredRegion around this one hides what Flutter paints. The child
     // is not among that, so it is hidden here instead, in the copy.
@@ -495,23 +539,14 @@ class _SecureRegionState extends State<SecureRegion> {
             key: _contentKey,
             onChanged: _requestCapture,
             onAttachmentChanged: _handleAttachmentChanged,
-            child: _SecureRegionMarker(child: content),
+            // The flight of a hero is painted above the page, outside the
+            // region. A hero in here stays where it is instead.
+            child: HeroMode(enabled: false, child: content),
           ),
         ],
       ),
     );
   }
-}
-
-/// Tells the regions below that they are inside one already.
-class _SecureRegionMarker extends InheritedWidget {
-  const _SecureRegionMarker({required super.child});
-
-  static bool isAbove(BuildContext context) =>
-      context.dependOnInheritedWidgetOfExactType<_SecureRegionMarker>() != null;
-
-  @override
-  bool updateShouldNotify(_SecureRegionMarker oldWidget) => false;
 }
 
 /// The native view that displays the copy of the child.
@@ -632,18 +667,35 @@ class _RenderSecureRegionContent extends RenderProxyBox {
 
   void _handleAttachmentChanged() => onAttachmentChanged();
 
-  /// Whether what the child paints is among what Flutter draws.
+  /// Whether the child is among what Flutter draws, and this region is the
+  /// one to show it.
   ///
   /// It is not while the region is offstage, under an opaque route or
-  /// otherwise skipped by an ancestor. The child is not repainted then
-  /// either, so what its layer holds may be out of date.
-  bool get isPainted => _contentLayer.layer?.attached ?? false;
+  /// otherwise skipped by an ancestor: the child is not repainted then, so
+  /// what its layer holds may be out of date. Nor is it inside another
+  /// region, whose copies it is part of, or below a follower that has
+  /// nothing to follow: the child is repainted there, but nothing says so.
+  bool get isPainted => _contentLayer.layer?.isOnScreen ?? false;
+
+  /// Whether [isPainted] can change without the layer being attached or
+  /// detached.
+  bool get isBelowFollower => _contentLayer.layer?.isBelowFollower ?? false;
+
+  /// Whether the child is too large for the native view at [pixelRatio].
+  bool isTooLargeAt(double pixelRatio) {
+    if (!hasSize) return false;
+    final int width = (size.width * pixelRatio).ceil();
+    final int height = (size.height * pixelRatio).ceil();
+    return width > _maximumDimension ||
+        height > _maximumDimension ||
+        width * height > _maximumPixels;
+  }
 
   /// Rasterizes the child, or returns null when there is nothing to show:
   /// it has not been painted yet, is not being drawn, or has no size.
   Future<ui.Image?> toImage(double pixelRatio) async {
     final _SecureContentLayer? layer = _contentLayer.layer;
-    if (layer == null || !layer.attached || !hasSize || size.isEmpty) {
+    if (layer == null || !layer.isOnScreen || !hasSize || size.isEmpty) {
       return null;
     }
     return layer.toImage(size, pixelRatio);
@@ -662,28 +714,94 @@ class _RenderSecureRegionContent extends RenderProxyBox {
 /// Holds everything the child paints.
 ///
 /// The layer stays in the layer tree so the child keeps painting like any
-/// other widget, but it only hands its children to scenes built by [toImage].
-/// To the scene that goes on screen it contributes an empty layer.
+/// other widget, but it only hands its children to the scene built by
+/// [toImage]. To the scene that goes on screen, and to any other that takes
+/// it in from outside, it contributes an empty layer.
+///
+/// Inside the layer of another region it is a layer like any other, which
+/// makes its child part of what that region shows.
 class _SecureContentLayer extends ContainerLayer {
   VoidCallback? onChanged;
   VoidCallback? onAttachmentChanged;
   bool _capturing = false;
 
+  /// Whether this layer is inside the layer of another region.
+  ///
+  /// What matters is where the child is painted, not where its widget is: a
+  /// region in a menu opened from inside another region is painted by the
+  /// overlay, outside that region, and needs a view of its own.
+  bool get isInsideAnother {
+    for (Layer? layer = parent; layer != null; layer = layer.parent) {
+      if (layer is _SecureContentLayer) return true;
+    }
+    return false;
+  }
+
+  /// Whether the scene Flutter puts on screen gets as far as this layer.
+  ///
+  /// It does not get into another region, nor below a follower that has no
+  /// leader and is not shown without one.
+  bool get isOnScreen {
+    if (!attached) return false;
+    for (Layer? layer = parent; layer != null; layer = layer.parent) {
+      if (layer is _SecureContentLayer) return false;
+      if (layer is FollowerLayer &&
+          layer.link.leader == null &&
+          !(layer.showWhenUnlinked ?? true)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Whether a follower above this layer decides, frame by frame, whether
+  /// the layer is drawn.
+  bool get isBelowFollower {
+    for (Layer? layer = parent; layer != null; layer = layer.parent) {
+      if (layer is FollowerLayer && !(layer.showWhenUnlinked ?? true)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // What this layer adds to a scene depends on where it is: nothing on its
+  // own, its children inside another region. Flutter keeps what a layer was
+  // made into for as long as nothing below it changes, and a layer can go
+  // from one place to the other without anything below it changing, or even
+  // being painted again. The next two methods see to it that nothing made
+  // in one place is used in the other.
+
   @override
   void attach(Object owner) {
     super.attach(owner);
+    // The empty layer this one has from a time on its own, in the tree or
+    // out of it (in the picture a `SnapshotWidget` takes of what is around
+    // it), would stand in for the child in the copies of the region it is in
+    // now. Giving it up also makes the layer above start over.
+    if (engineLayer != null && isInsideAnother) engineLayer = null;
     onAttachmentChanged?.call();
   }
 
   @override
   void detach() {
+    // Inside another region, what the layers above made of this one holds
+    // the child. They may be taken anywhere from here, this layer with them,
+    // into the tree or not, and what they made must not go along: on its own
+    // this layer gives nothing. The layer right above is told to start over,
+    // and those above it hear of it when the next scene is put together.
+    parent?.markNeedsAddToScene();
     super.detach();
     onAttachmentChanged?.call();
   }
 
   @override
   void addToScene(ui.SceneBuilder builder) {
-    if (_capturing) {
+    // Nothing gets inside another region but the copies of that region and
+    // pictures taken of parts of its child, and this layer is part of that
+    // child. It keeps no engine layer there: what the layers around it retain
+    // is then always the child.
+    if (_capturing || isInsideAnother) {
       addChildrenToScene(builder);
       return;
     }
@@ -697,6 +815,42 @@ class _SecureContentLayer extends ContainerLayer {
     );
     builder.pop();
     onChanged?.call();
+  }
+
+  // Flutter looks through the layers on every frame, for the style of the
+  // status bar. A follower only learns where it is when it is added to a
+  // scene, which below this layer is the next copy and not the frame being
+  // drawn, and asked before that it throws.
+  @override
+  bool findAnnotations<S extends Object>(
+    AnnotationResult<S> result,
+    Offset localPosition, {
+    required bool onlyFirst,
+  }) {
+    if (_hasLostFollower(this)) return false;
+    return super.findAnnotations<S>(
+      result,
+      localPosition,
+      onlyFirst: onlyFirst,
+    );
+  }
+
+  /// Whether a follower below [layer] has a leader and does not know where
+  /// that puts it.
+  static bool _hasLostFollower(ContainerLayer layer) {
+    for (
+      Layer? child = layer.firstChild;
+      child != null;
+      child = child.nextSibling
+    ) {
+      if (child is FollowerLayer &&
+          child.link.leader != null &&
+          child.getLastTransform() == null) {
+        return true;
+      }
+      if (child is ContainerLayer && _hasLostFollower(child)) return true;
+    }
+    return false;
   }
 
   Future<ui.Image> toImage(Size size, double pixelRatio) async {
