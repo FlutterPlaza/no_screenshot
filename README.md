@@ -29,7 +29,7 @@ More demos: [iOS on/off](https://github.com/FlutterPlaza/no_screenshot/blob/deve
 | Cover the app in the app switcher with an image, a blur or a color | `screenshotWithImage()`, `screenshotWithBlur()`, `screenshotWithColor()`, `overlayOff()` | ✅ | ✅ | ✅ | ⚠️ | ❌ | ⚠️ |
 | Protect a page for as long as it is shown | `SecureWidget` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Protect by route | `SecureNavigatorObserver` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Keep one widget out of captures (experimental) | `SecureRegion` | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Keep one widget out of captures (experimental, see its [limitations](#limitations-of-secureregion)) | `SecureRegion` | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Hide a value on screen until the user reveals it | `ObscuredRegion`, `ObscuredText` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Left-to-right and right-to-left layouts | | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
@@ -146,7 +146,18 @@ SecureRegion(child: ObscuredText(netPay, mask: ObscuringMask.money))
 - **Revealing:** a tap, or an `ObscuredRegionController` for one button over several values, for revealing from code, and for hiding again after a delay. Values are hidden again whenever the app leaves the screen.
 - **In a capture,** the child of a `SecureRegion` is missing on iOS and a black rectangle on Android 12 and later. Android 11 and older refuse the whole screenshot while a region is visible.
 - A blur keeps a value from people, not from a screenshot. Put it in a `SecureRegion` for that.
-- `SecureRegion` is experimental. It is a platform view, an opaque rectangle on Android, and what it shows trails its child by a frame or two: read its [limitations](https://github.com/FlutterPlaza/no_screenshot/blob/development/doc/guide.md#secureregion-keep-one-widget-out-of-captures) before relying on it.
+
+#### Limitations of `SecureRegion`
+
+`SecureRegion` is experimental. Know these before relying on it:
+
+- **On Android, an app that shows regions can stop responding while its window is resized continuously,** for example while the edge of a freeform or desktop-mode window is dragged. The cause is a deadlock in Flutter's engine that every app with a Hybrid Composition view is exposed to ([flutter/flutter#196508](https://github.com/flutter/flutter/issues/196508)), and the plugin cannot prevent it. It needs Flutter to have drawn something over a region first: a dialog or a menu above one, or an `ObscuredRegion` that blurs around a `SecureRegion`. Put the `SecureRegion` on the outside, as above, and nothing is drawn over it. Rotating the device has not caused it in testing.
+- **On Android a region slows rendering down and is an opaque rectangle.** It is a Hybrid Composition platform view, which slows down the whole Flutter view while one is on screen, and it is filled with `backgroundColor` or the nearest plain color behind it.
+- **What a region shows trails its child by a frame or two.** It is empty for a moment each time it comes back on screen and, on Android, after a rotation; while a window is being resized it can stay empty until the size settles. Use it for values that are static or change occasionally, not for animations or video.
+- **Only what the child paints in its own place is protected,** not the menus, tooltips or other overlays it opens. The child must not contain platform views, textures, or a `Navigator` or an `Overlay` of its own.
+- **macOS, Linux, Windows and the Web show the child unprotected** (check `SecureRegion.isSupported`), and so does an iOS app running on a Mac.
+
+The [guide](https://github.com/FlutterPlaza/no_screenshot/blob/development/doc/guide.md#secureregion-keep-one-widget-out-of-captures) has the full list.
 
 ## Platform notes
 
