@@ -13,6 +13,8 @@ public class MacOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     private static var independentPrevention: Bool = false
     private static var preventScreenShot: Bool = false  // effective state
     private var eventSink: FlutterEventSink? = nil
+    private var isEventPollRunning: Bool = false
+    private var eventPollGeneration: Int = 0
     private var lastSharedPreferencesState: String = ""
     private var hasSharedPreferencesChanged: Bool = false
     private var isImageOverlayModeEnabled: Bool = false
@@ -777,24 +779,43 @@ public class MacOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHand
 
     public func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
         eventSink = events
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            self.screenshotStream()
+        // A second onListen must not start a second loop.
+        if !isEventPollRunning {
+            isEventPollRunning = true
+            scheduleEventPoll()
         }
         return nil
     }
 
     public func onCancel(withArguments arguments: Any?) -> FlutterError? {
         eventSink = nil
+        isEventPollRunning = false
+        // Invalidate any tick that is already scheduled, so a cancel
+        // followed by a quick re-listen cannot leave two loops running.
+        eventPollGeneration += 1
         return nil
     }
 
-    private func screenshotStream() {
-        if hasSharedPreferencesChanged {
-            eventSink?(lastSharedPreferencesState)
-            hasSharedPreferencesChanged = false
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+    private func scheduleEventPoll() {
+        let generation = eventPollGeneration
+        // Weak: the pending tick must not keep the plugin (and its sink)
+        // alive after the engine that owned it is gone (same loop as the
+        // iOS crash in #182).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self = self, self.eventPollGeneration == generation else { return }
             self.screenshotStream()
         }
+    }
+
+    private func screenshotStream() {
+        guard isEventPollRunning, let eventSink = eventSink else {
+            isEventPollRunning = false
+            return
+        }
+        if hasSharedPreferencesChanged {
+            hasSharedPreferencesChanged = false
+            eventSink(lastSharedPreferencesState)
+        }
+        scheduleEventPoll()
     }
 }

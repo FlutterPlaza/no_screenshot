@@ -31,6 +31,10 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         }
     }
     private var eventSink: FlutterEventSink? = nil
+    private var isEventPollRunning: Bool = false
+    private var eventPollGeneration: Int = 0
+    // Weak: the engine owns its registrars. Nil means the engine is gone.
+    private weak var registrar: FlutterPluginRegistrar?
     private var lastSharedPreferencesState: String = ""
     private var hasSharedPreferencesChanged: Bool = false
     private var isImageOverlayModeEnabled: Bool = false
@@ -64,11 +68,15 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         eventChannel = FlutterEventChannel(name: eventChannelName, binaryMessenger: registrar.messenger())
 
         let instance = IOSNoScreenshotPlugin()
+        instance.registrar = registrar
 
         registrar.addMethodCallDelegate(instance, channel: methodChannel!)
         eventChannel?.setStreamHandler(instance)
         registrar.addApplicationDelegate(instance)
         registrar.addSceneDelegate(instance)
+        // The engine only calls detachFromEngine(for:) on published
+        // instances, so publishing is what makes that teardown run.
+        registrar.publish(instance)
     }
 
     // MARK: - Inline Screenshot Prevention (replaces ScreenProtectorKit)
@@ -659,25 +667,75 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
 
     public func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
         eventSink = events
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            self.screenshotStream()
-        }
+        startEventPoll()
         return nil
     }
 
     public func onCancel(withArguments arguments: Any?) -> FlutterError? {
-        eventSink = nil
+        stopEventStream()
         return nil
     }
 
-    private func screenshotStream() {
-        if hasSharedPreferencesChanged {
-            eventSink?(lastSharedPreferencesState)
-            hasSharedPreferencesChanged = false
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+    // Called when the engine is deallocated. Only this instance's state is
+    // torn down: the channels are static and may already belong to a newer
+    // engine's plugin instance.
+    public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
+        stopEventStream()
+        NotificationCenter.default.removeObserver(self)
+        isRecordingListening = false
+    }
+
+    private func startEventPoll() {
+        // A second onListen must not start a second loop.
+        guard !isEventPollRunning else { return }
+        isEventPollRunning = true
+        scheduleEventPoll()
+    }
+
+    private func stopEventStream() {
+        eventSink = nil
+        isEventPollRunning = false
+        // Invalidate any tick that is already scheduled, so a cancel
+        // followed by a quick re-listen cannot leave two loops running.
+        eventPollGeneration += 1
+    }
+
+    private func scheduleEventPoll() {
+        let generation = eventPollGeneration
+        // Weak: the pending tick must not keep the plugin (and its sink)
+        // alive after the engine that owned it is gone.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self = self, self.eventPollGeneration == generation else { return }
             self.screenshotStream()
         }
+    }
+
+    private func screenshotStream() {
+        guard isEventPollRunning, let eventSink = eventSink else {
+            isEventPollRunning = false
+            return
+        }
+        // The engine's registrar is gone, so the engine is too.
+        guard let registrar = registrar else {
+            stopEventStream()
+            return
+        }
+        // An engine whose view controller was released is shut down without
+        // onCancel or detachFromEngine running, yet it can stay allocated
+        // (seen on "Designed for iPad" apps on a Mac when the window closes
+        // in the background). Calling the sink then raises an uncatchable
+        // NSInternalInconsistencyException ("Sending a message before the
+        // FlutterEngine has been run") on engines that do not drop such
+        // sends themselves (#182). So a pending change is held while the
+        // engine has no view controller or the app is in the background,
+        // and delivered once both are back.
+        if hasSharedPreferencesChanged
+            && registrar.viewController != nil
+            && UIApplication.shared.applicationState != .background {
+            hasSharedPreferencesChanged = false
+            eventSink(lastSharedPreferencesState)
+        }
+        scheduleEventPoll()
     }
 
     private func attachWindowIfNeeded() {
