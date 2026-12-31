@@ -67,6 +67,9 @@ class ObscuredRegionController extends ChangeNotifier {
   /// await WidgetsBinding.instance.endOfFrame;
   /// controller.reveal();
   /// ```
+  ///
+  /// A frame that is drawn while the app is still off screen ends that wait
+  /// early. Nothing is revealed then either, and [isObscured] says so.
   void reveal() {
     if (!_AppWatch.isShown(_binding?.lifecycleState)) return;
     _restartTimer();

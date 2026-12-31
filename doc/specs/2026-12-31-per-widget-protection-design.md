@@ -2,7 +2,7 @@
 
 Date: 2026-12-31
 Issue: [#164](https://github.com/FlutterPlaza/no_screenshot/issues/164)
-Status: implemented on `feat/secure-region-164`, experimental. Checked on an iPhone; not on a physical Android phone (see [Open items](#open-items))
+Status: implemented on `feat/secure-region-164`, experimental. Checked on an iPhone. On an Android phone (a Galaxy Note 9) a crash was found, traced to Flutter's engine and avoided; what the screen and the captures of that phone show is still to be looked at (see [Open items](#open-items))
 
 ## Goals
 
@@ -54,7 +54,7 @@ SecureRegion
 - The child is laid out, hit tested and painted like any other widget, into `_SecureContentLayer`.
 - `_SecureContentLayer.addToScene` gives the **on-screen** scene an empty retained offset layer and nothing else. Its children are only added to the scene it builds itself in `toImage`, behind a `_capturing` flag. The child therefore never reaches the surface Flutter puts on screen, which is the surface captures see. `RepaintBoundary.toImage` on an ancestor goes through the same method and gets the same empty layer.
 - When the on-screen scene asks the layer to add itself, something below it has changed. The layer reports that through `onChanged`, and the state schedules a copy for after the frame.
-- A copy is `toImage` at the device pixel ratio, then `toByteData()` (premultiplied RGBA), then one `update` call on the view's own channel.
+- A copy is `toImage` at the device pixel ratio, then `toByteData()` (premultiplied RGBA), then one `update` call on the view's own channel. On Android a copy only starts once the native view has said that Flutter is drawing it; see [Copies wait for the view](#copies-wait-for-the-view).
 - The native view draws the pixels in a surface the operating system leaves out of captures.
 - The native view takes no input of any kind. Pointers go through it (`IgnorePointer`, and `isUserInteractionEnabled = false` / a non-clickable view natively), accessibility does not see it, and `ExcludeFocus` keeps it out of keyboard traversal: a platform view brings a focus node of its own, and without this "next" on the keyboard would stop on a view that shows nothing to type in and close the keyboard.
 
@@ -69,14 +69,17 @@ Which region is inside which is decided **from the layer tree**, not from the wi
 - `isOnScreen` is false for it, so the inner region counts as not painted. It still builds a native view (at build time a widget cannot know where it will be painted), which is never told to show anything.
 - A change inside the inner child marks the layers above it, the outer region's included, and the outer region copies.
 
-**Moving between the two.** What the layer adds to a scene depends on where it is, and Flutter keeps what a layer was made into (its engine layer) for as long as nothing below it changes. A region can change places without anything below it changing, or even being painted again: a `GlobalKey` moves it, or a `SnapshotWidget` takes its layers out of the tree to draw a picture of them. Two rules keep what was made in one place from being used in the other:
+**Moving between the two.** What the layer adds to a scene depends on where it is, and Flutter keeps what a layer was made into (its engine layer) for as long as nothing below it changes, to use it again in the next scene (`addRetained`). A region can change places without anything below it changing or being painted again: a `GlobalKey` moves it, or a `SnapshotWidget` takes its layers out of the tree to draw a picture of them. While nothing around it is drawn (under `Offstage`, in a tab that is not shown, under an opaque page) it even changes places without its layer being attached or detached: `Layer.remove` only detaches a layer that is attached.
 
-- *On `attach`, inside another region, the layer gives up its engine layer.* The empty layer it has from a time on its own would stand in for the child in the copies of the outer region, until the child happened to repaint. Setting `Layer.engineLayer` also marks the parent as needing `addToScene`.
-- *On `detach`, the layer marks its parent as needing `addToScene`.* Inside another region, the layers above this one hold the child in what they kept from the outer copies. The region's own repaint boundary is one of them, and it goes wherever the region goes. Without this rule Flutter put the child of a region on screen, in the open, when the region left another one without being repainted: the retained layer of that boundary went straight into the on-screen scene. A copy of the region itself made before the next frame does not undo the mark, because it clears the flag of the region's layer and not of its parent, and the layers further up hear of it when the next scene is built (`updateSubtreeNeedsAddToScene`).
+So the layer looks at where it is **each time a scene is put together**. `ContainerLayer.buildScene` first asks every layer below it whether it changed (`updateSubtreeNeedsAddToScene`), and there the layer compares where it is with what it added to the last scene that took it in from outside (`_addedChildren`: its children, or nothing):
 
-The mark is made on `detach`, not on the next `attach`, because layers can be used without ever being attached in between: a `SnapshotWidget` paints its child into a layer of its own and draws the result as a picture. A region that leaves another one straight into such a widget is not in the picture. Nor is a region that is inside both another region and a `SnapshotWidget` in `SnapshotMode.forced`: out of the tree its layer has no region above it and gives nothing, which is the safe way round. (Page transitions snapshot in a mode that gives up when it meets a platform view, so they draw a page with a region in it the ordinary way.)
+- If it would now add something else, it says that it changed. Every layer above it then starts over instead of using what it kept, so nothing made of this layer in the other place goes into the scene.
+- On its way into another region it also gives up its engine layer. The empty layer it has from its time alone would otherwise stand in for the child in the copies of the outer region, the next time something else in that region changes.
+- Its own copies do not count as scenes it was taken into: nothing above the layer is made from them.
 
-Neither rule came out of a review. A mutation survived; see [Testing](#testing).
+The rule has no ordering assumptions. Whatever moved the layer, and whether or not anything was attached, detached or painted on the way, every scene asks first. That covers the scenes Flutter builds for the screen, the pictures an app takes with `RepaintBoundary.toImage`, and the ones a `SnapshotWidget` draws from layers that are never attached: a region that leaves another one straight into such a widget is not in the picture. Nor is a region that is inside both another region and a `SnapshotWidget` in `SnapshotMode.forced`: out of the tree its layer has no region above it and adds nothing, which is the safe way round. (Page transitions snapshot in a mode that gives up when it meets a platform view, so they draw a page with a region in it the ordinary way.)
+
+The rule had an earlier form, which acted when the layer was attached or detached: give up the engine layer on `attach` inside another region, mark the parent on `detach`. That form came out of a mutation that survived (see [Testing](#testing)), and the third review found what it missed: a region that leaves another one while neither is drawn is neither attached nor detached. With a picture taken of the inner region in between, which builds a scene that clears the marks, Flutter put the child of the region on screen when the page was shown again (finding 1 of the [third review](#review-of-the-third-version)). The two rules are gone; every test written for them passes with the present one alone.
 
 The first version decided nesting from the widget tree, with an inherited marker, and an inner region built only its child. That is wrong wherever the two trees disagree: the content of a menu, a dialog or an `OverlayPortal` opened from inside a region is below it in the widget tree but painted by the overlay, outside its layer. A region there found the marker, built no view, and its child was painted on screen like anything else (finding I2 of the second review).
 
@@ -108,6 +111,12 @@ One `MethodChannel` per view: `com.flutterplaza.no_screenshot/secure_region/<vie
 
 Android also receives `{background}` as creation parameters, so the view has a color before its first copy.
 
+One call goes the other way, on Android only:
+
+| Call | Argument | Meaning |
+|---|---|---|
+| `composited` | `true` or `false` | Flutter has started, or stopped, drawing the view. Dart makes no copy in between; see [Copies wait for the view](#copies-wait-for-the-view). |
+
 Errors:
 
 | Code | From | Meaning |
@@ -117,7 +126,7 @@ Errors:
 | `out_of_memory` | `update`, Android | No bitmap of that size could be allocated. The view shows its fill. |
 | `draw_failed` | `update` and `clear`, Android | There is a surface and it could not be locked. It still shows what it showed before. |
 
-Dart treats any error of `update` as a failed copy: it empties the view and reports the error. An error of `clear` is reported.
+Dart treats any error of `update` as a failed copy: it empties the view and reports the error. An error of `clear` is reported, and the view counts as still holding its picture: emptying is tried again the next time the view should be empty, and when the app is resumed.
 
 ### iOS
 
@@ -144,6 +153,28 @@ The view is not focusable, not clickable and not important for accessibility. A 
 
 The surface is destroyed when the window is stopped and created again when it is back. The view then redraws what it holds, which is the fill alone once Dart has handled the hide (see *What the native views keep* below).
 
+#### Copies wait for the view
+
+On Android a `SecureRegion` starts no copy until its native view has said that Flutter is drawing it, and stops when the view says that it no longer is. The reason is a race in Flutter's engine that a copy can lose, which stops the app; see [The crash on the Galaxy Note 9](#the-crash-on-the-galaxy-note-9) for how it was found.
+
+*The engine.* A frame that holds a Hybrid Composition view is drawn on the platform thread, so that the native views and Flutter's own surface change together. For the first such frame the raster thread hands its work over: `AndroidExternalViewEmbedder::PostPrerollAction` calls `RasterThreadMerger::MergeWithLease`, which merges the two task queues and only then runs the callback that releases the OpenGL context on the raster thread (`surface_->ClearRenderContext()`, set in `Rasterizer::Setup`). From the moment the queues are merged, the platform thread runs whatever raster task is waiting. If one is, and it gets there before the raster thread has let go of the context, `eglMakeCurrent` fails with `EGL_BAD_ACCESS`. For a `Scene.toImage` nobody looks at that result (`DoMakeRasterSnapshot` in `shell/common/snapshot_controller_impeller.cc`), Impeller's OpenGL reactor is told that a context is current, and the first command it encodes fails a `FML_CHECK`: `Must be able to encode GL commands without error.` The same ordering exists on the way back, when the threads part again after ten frames without a native view.
+
+*Why a `SecureRegion` ran into it.* Its copy is a `Scene.toImage`, issued right after a frame in which its child was painted. The first frame that paints the child is also the first one that holds the native view, so the copy was queued directly behind the frame that makes the threads change places. Whether the app survived depended on the scheduler: the raster thread has to lose its processor between the two steps. On the phone that happened in about one launch in six, nearly always the first one after an install, when the frame before spends tens of milliseconds compiling shaders: the copies are then already waiting, and the platform thread idle, when the raster thread gets to the frame that makes the threads change places.
+
+*The rule.* While Flutter draws a view on the platform thread, a copy is rasterized inside the `toImage` call itself (`RunNowOrPostTask` runs the task at once on the thread that owns the queue), so nothing is left waiting when the threads change places. A view being drawn by Flutter is therefore the one state in which a copy is safe, and the view can tell: the embedding places every Hybrid Composition view again for each frame that holds it (`PlatformViewsController.onDisplayPlatformView` calls `setLayoutParams` and `bringToFront` on it, from the thread that draws the frame, after the hand-over), and hides the views a frame leaves out (`finishFrame`).
+
+- The `SurfaceView` reports `composited: true` from `setLayoutParams` and `bringToFront`, and `composited: false` when it stops being visible (`onVisibilityChanged`, `onWindowVisibilityChanged`, `onDetachedFromWindow`). Only changes are sent.
+- Dart keeps the last report (`_composited`) and makes no copy while it is false. A copy that is wanted in the meantime empties the view, by the invariant below, and is made when the view reports `true`.
+- A view that replaces another starts out not drawn, and the widget stops listening to the one before it.
+- The first frame with a view is drawn twice, and the embedding hides the views in between because the first pass has no picture yet. The reports are then `true`, `false`, `true`; Dart handles them in that order after both passes.
+- iOS is not affected: there the threads do not change places for a native view, and the view reports nothing.
+
+*What it costs.* The first copy of a region is made a frame or two later than before, after the frame that first holds the native view instead of right behind it. If a future embedding stopped placing the views for every frame, the regions would stay empty, which a test on a device shows at once; they would not show anything they should not.
+
+*Alternatives considered.* Texture-based platform views draw the view into Flutter's own surface, which is what a capture sees. A timer after the first frame only makes the race less likely. `FrameTiming` reports arrive up to a second late in release builds. A `SurfaceView` managed by the plugin outside Flutter's platform views would not be clipped, covered or moved with the page.
+
+*What is left of it.* The race is the engine's: an app's own `toImage` (a share sheet that renders a card, say) issued just as the first native view of any plugin appears can lose it the same way. That is outside this plugin. A report for flutter/flutter is drafted under [Open items](#open-items).
+
 **Fill color.** `SecureRegion.backgroundColor` if set. Otherwise Dart walks up the element tree and alpha-blends the colors of the ancestors that paint a plain one (`ColoredBox`, `PhysicalModel`, `PhysicalShape`, a background `DecoratedBox` with a `BoxDecoration` or `ShapeDecoration` color) until the result is opaque, then falls back to white or black by platform brightness. The color is resolved in `build` and again before every copy, because an ancestor can change color without the region being rebuilt.
 
 ### Fail-secure rules
@@ -164,12 +195,13 @@ One invariant carries all of them: **the native view holds either nothing or a p
 | The child is painted again | A copy is taken, changed or not: the layer can come back exactly as it was, with nothing else asking for one. |
 | A copy was in flight when the view was emptied | Dropped: a `_generation` counter goes up every time the view is emptied, and a copy that started under an older generation is not sent. |
 | The native view is replaced or disposed mid-copy | The copy is dropped (`identical(channel, _channel)`), `MissingPluginException` is ignored. |
-| The view cannot be emptied | Reported through `FlutterError.reportError`. iOS has no way to fail here; Android fails with `draw_failed` when the surface cannot be locked. |
+| The view cannot be emptied | Reported through `FlutterError.reportError`, and the view counts as holding its picture still: it is emptied again the next time it should be empty, and the app being resumed is one more occasion to look at it. Nothing tries on a timer, so a view that is on screen keeps the picture until then. iOS has no way to fail here; Android fails with `draw_failed` when the surface cannot be locked. |
+| Android: Flutter is not drawing the native view (not yet, or no longer) | No copy is started. One that is wanted empties the view and is made when the view says it is drawn; see [Copies wait for the view](#copies-wait-for-the-view). |
 | No secure canvas on iOS | Nothing is shown, and every copy fails with `no_secure_canvas`. |
-| The child is too large: over 16 384 pixels on a side or 16 777 216 in all, at the device pixel ratio | Not even rasterized. The view is emptied and the error is reported once, and again only after the child has been small enough in between. |
+| The child is too large: over 16 384 pixels on a side or 16 777 216 in all, at the device pixel ratio | Not even rasterized. The view is emptied and the error is reported once, and again only after the child has been drawn at a size that fits in between. A copy asked for while the child is not drawn says nothing about its size. |
 | The child is below a follower that has lost its target and is not shown without one | It counts as not painted: the view is emptied. The region looks again after every frame for as long as it is below such a follower. |
 | The region is inside another region | It shows nothing itself and copies nothing. Its child is part of the outer copy. The size limit applies to the outer region only. |
-| The region moves into or out of another one without being painted again | Its layer gives up its engine layer, so nothing made of it in the other situation is reused. |
+| The region moves into or out of another one, painted again or not, drawn at the time or not | Its layer says so when the next scene is put together, so nothing made of it in the other place is used again; see *Moving between the two*. |
 
 The state keeps track of whether the view was last told to show something (`_nativeEmpty`), so emptying an empty view sends nothing.
 
@@ -209,7 +241,7 @@ The state keeps track of whether the view was last told to show something (`_nat
 - `ExcludeFocus(excluding: obscured)` sits around the child in both states. `IgnorePointer` does not stop the keyboard: without this, Tab reaches a hidden field or button, Enter presses it, and "select all" then "copy" read it. Because the widget stays in place while the child is revealed, a field that has the focus loses it, and the keyboard, at the moment it is hidden.
 - A method changes what Flutter paints. A platform view inside the child is drawn by the platform and is not blurred; `dots` and `placeholder`, which do not paint the child, hide it.
 - A method reaches what the child paints in its own place, like a `SecureRegion` does. `Ink` on the `Material` above, and a menu or a tooltip opened before the child was hidden, stay as they are. Documented.
-- `HeroMode(enabled: !obscured)` sits around the child. The shuttle of a flight is built from the hero's child, outside the method, so a hero in a hidden child would fly as its readable self (finding I1). A hero in a revealed child flies as usual.
+- `HeroMode(enabled: false)` sits around the child: a `Hero` inside the region does not fly. The shuttle of a flight is built from the hero's child, in the navigator's overlay, outside the method, so a hero from a hidden child would fly as its readable self (finding I1 of the second review). The first answer was `HeroMode(enabled: !obscured)`, which only stops flights from starting: a hero that was already on its way when the child was hidden went on showing the value until it landed, and under a back swipe that is held that can be for as long as the finger stays down (finding 2 of the third review). Nothing in the framework stops a flight under way or reaches its shuttle. A `Hero` *around* the region flies as a region of its own, which follows the controller like the others, hidden in mid-flight included; that is what the documentation recommends.
 - The child keeps its state through a `GlobalKey` as it moves in and out of whatever the method wraps it in.
 
 ### The controller and the app
@@ -219,9 +251,9 @@ The state keeps track of whether the view was last told to show something (`_nat
 | **Leaving hides.** The content is hidden when the app goes from shown (`resumed`, `inactive`, or no state reported yet) to not shown (`hidden`, `paused`, `detached`). | The point of the feature. |
 | **Only the transition counts.** | An app coming back from the background is reported `hidden` once more on its way (`paused → hidden → inactive → resumed`). Hiding on that report would undo, on a phone and not on a computer, where there is no such report, whatever was revealed in the meantime. |
 | **Nothing is revealed off screen.** `reveal()` and `toggle()` do nothing while the app is not shown. | Nobody can say who will be looking when the app comes back: a reveal that completes in the background (the answer of a server that arrives after the user has left) would otherwise greet whoever opens the app next. A biometric sheet over the app only makes it `inactive`, where `reveal()` works. |
-| **Code that may be answered before the app is back waits for it.** `await WidgetsBinding.instance.endOfFrame`, then `reveal()`. | On Android the result of an activity that took over the screen (a sign-in page) is delivered before `onResume`, so it can reach Dart while the app is still reported `paused`. `endOfFrame` completes once a frame has been drawn, and none is drawn until the app is shown again. In the dartdoc of `reveal()` and the README; tested. |
+| **Code that may be answered before the app is back waits for it.** `await WidgetsBinding.instance.endOfFrame`, then `reveal()`. | On Android the result of an activity that took over the screen (a sign-in page) is delivered before `onResume`, so it can reach Dart while the app is still reported `paused`. `endOfFrame` completes once a frame has been drawn, which as a rule is when the app is shown again. A frame that is drawn while the app is still off screen (Flutter forces one when the window changes size there, for one) ends the wait early; `reveal()` is then refused like any other made off screen, and `isObscured` says so. In the dartdoc of `reveal()` and the README; tested. |
 | **A controller created revealed stays as created.** `ObscuredRegionController(obscured: false)` built while the app is off screen shows its content when the app is next on screen, and hides it the next time the app leaves. | The app asked for that in so many words. |
-| **Stopping the watch from inside a notification is safe.** `obscure()` and `dispose()` may be called while Flutter is going through its observers: another observer hides the controller, a listener of the controller disposes of it. | `AppLifecycleListener` asserts against being disposed of there, and `WidgetsBinding` goes on to call the observers it had when it started. The watch ignores a call that reaches it after it was stopped (`identical(controller._appWatch, this)`). |
+| **Stopping the watch from inside a notification is safe.** `obscure()` and `dispose()` may be called while Flutter is going through its observers of the app: another observer hides the controller, or disposes of it. | `AppLifecycleListener` asserts against being disposed of there, and `WidgetsBinding` goes on to call the observers it had when it started. The watch ignores a call that reaches it after it was stopped (`identical(controller._appWatch, this)`). A *listener of the controller* is another matter: like any `ChangeNotifier`, the controller must not be disposed of from inside its own notification, and asserts against it (finding 5 of the third review corrected this sentence, which used to say otherwise). |
 
 Alternatives considered for a reveal made off screen:
 
@@ -319,30 +351,36 @@ A run that is not painted in a copy keeps its place through a transparent style 
 
 ### Dart
 
-`flutter test`: 340 tests, all passing; line coverage 97.4% (CI requires 75%). `dart format` and `flutter analyze` are clean apart from four deprecation notices in the example that were there before; `dart doc` reports nothing in the new files.
+`flutter test`: 368 tests, all passing; line coverage 97.5% (CI requires 75%). `dart format` and `flutter analyze` are clean apart from four deprecation notices in the example that were there before; `dart doc` reports nothing in the new files.
 
 | File | Tests | Covers |
 |---|---|---|
-| `test/secure_region_test.dart` | 140 | Nothing of the child in Flutter's own image; copy on repaint, nested repaint boundaries, pixel ratio changes; interaction; failure of a copy and of a `clear`; the app hidden, paused, detached, shown, hidden again before a frame; a region created while hidden; nothing copied before the first frame after a return; the child covered by a page, offstage, invisible, see-through, not the one a stack shows, scrolled out of view, left without a size, below a follower that lost its target; generation drop; keyboard focus and semantics; a region inside another, in overlay content, moving into and out of another one with and without being repainted, into a snapshot; pictures the app takes from inside a region; a hero inside and around a region; a follower and an annotation inside a region, a target inside a region followed from outside; the size limits; a native view that replaces the first; child state; scope nesting; Android fill; unsupported platforms |
-| `test/obscured_region_test.dart` | 42 | Every method, their equality, blur bounds and sigma, taps, keyboard focus, heroes in a hidden and in a revealed child, controllers with and without a region mounted, the lifecycle rules of the controller (leaving, coming back, reveals made off screen, under a system dialog and after waiting for the app, a controller created revealed off screen, hiding and disposing during a notification), semantics, selection, nesting |
+| `test/secure_region_test.dart` | 166 | Nothing of the child in Flutter's own image; copy on repaint, nested repaint boundaries, pixel ratio changes; interaction; failure of a copy and of a `clear`, a view that could not be emptied and one that is gone; on Android, nothing copied before the native view says it is drawn, nor a change made in the meantime, the copy that was held back, a view that is hidden again at once, a view that replaces the first, the app hidden and back, calls the widget does not know; the app hidden, paused, detached, shown, hidden again before a frame; a region created while hidden; nothing copied before the first frame after a return; the child covered by a page, offstage, invisible, see-through, not the one a stack shows, scrolled out of view, left without a size, below a follower that lost its target; generation drop; keyboard focus and semantics; a region inside another, in overlay content, moving into and out of another one with and without being repainted, put elsewhere inside it afterwards, leaving it while neither is drawn after a picture was taken, into a snapshot; pictures the app takes from inside a region; a hero inside and around a region; a follower and an annotation inside a region, a target inside a region followed from outside; the size limits; a native view that replaces the first; child state; scope nesting; Android fill; unsupported platforms |
+| `test/obscured_region_test.dart` | 44 | Every method, their equality, blur bounds and sigma, taps, keyboard focus, a hero in the child (hidden, revealed, hidden on its way), a hero around the region, controllers with and without a region mounted, the lifecycle rules of the controller (leaving, coming back, reveals made off screen, under a system dialog and after waiting for the app, a controller created revealed off screen, hiding and disposing during a notification), semantics, selection, nesting |
 | `test/obscured_text_test.dart` | 23 | Every mask, what the money mask leaves around the amount, ranges however they come, fail-secure rule, grapheme safety, blur structure, no movement on reveal, sigma, unpainted style, `obscuringCharacter`, text settings |
 | `test/obscured_region_controller_test.dart` | 1 | A controller where no app is running (no binding) |
 | `test/obscured_region_late_binding_test.dart` | 1 | A controller created before the app starts watching once it is listened to |
 
 The native side is faked at the platform-view and method-channel level; images are read back with `toImage` and compared pixel by pixel. The lifecycle tests send the states over `flutter/lifecycle` as the engine does, and tell apart what happens with and without a frame in between.
 
-Mutation checks. Seventy-one deliberate breakages, each applied to a scratch copy, each caught by at least one test:
+Mutation checks. Eighty-nine deliberate breakages, each applied to a scratch copy, each caught by at least one test:
 
-- `SecureRegion`: child painted on screen; scope not applied; generation not checked; not emptied when the app is hidden; not emptied on failure; copy on show without waiting for a frame; copy made while suspended; a region built while the app is hidden copies at once; nothing resumes after the app is shown; resume not rescheduled after a hide before the frame; no retry on resume; a paused app, a detached app counts as shown; view keeps its picture when the child stops being painted; a child that is not painted is copied all the same; a layer counts as on screen wherever it is attached; nothing copied when the child is painted again; view keeps its picture when there is nothing to copy; view emptied again although it is empty; view not marked as showing something; a new native view is not given the child; fill not sent with `clear`; native view takes the keyboard focus; native view is in the semantics tree.
-- `SecureRegion`, nesting and layers: a hero in a region flies; a region inside another is left out of its copies; is only in its copies (the first design of this round); copies on its own as well; a layer keeps its empty engine layer inside another region; the layers above keep what they made of a layer that leaves; a layer gives up its engine layer wherever it is attached; a layer that leaves only marks itself; a follower with nothing to follow counts as drawn; any unlinked follower counts as not drawn; nothing looks again below a follower; annotations below a region are never found; are looked for below a follower that cannot answer; only followers right below the region are looked at; any follower stops the search.
-- `SecureRegion`, size: a child too wide, too high, with too many pixels is copied; a child as long as a copy can be is refused; a region that is part of another is held to the limit; the error is reported every time; never again; the view keeps its picture when the child gets too large.
-- `ObscuredRegion`: outer method not passed through a revealed region; hidden child interactive; hidden child readable by accessibility; hidden child focusable; a hero in a hidden child flies; a hero in a revealed child does not; controller does not watch the app, when it starts revealed, when it is revealed later, when it is only listened to; controller keeps watching after `dispose`; `inactive` hides; `paused` does not; content is revealed while the app is off screen; the report of a hidden app on its way back hides; a watch that was stopped still hides; blur not clipped; blur stops growing at 24.
+- `SecureRegion`: child painted on screen; scope not applied; generation not checked; not emptied when the app is hidden; not emptied on failure; copy on show without waiting for a frame; copy made while suspended; a region built while the app is hidden copies at once; nothing resumes after the app is shown; resume not rescheduled after a hide before the frame; no retry on resume; a paused app, a detached app counts as shown; view keeps its picture when the child stops being painted; a child that is not painted is copied all the same; a layer counts as on screen wherever it is attached; nothing copied when the child is painted again; view keeps its picture when there is nothing to copy; view emptied again although it is empty; view not marked as showing something; a new native view is not given the child; fill not sent with `clear`; native view takes the keyboard focus; native view is in the semantics tree; a view that could not be emptied counts as empty; is not looked at when the app is resumed; a view that is gone is reported when it cannot be emptied.
+- `SecureRegion`, waiting for the Android view: a copy is made before the view says it is drawn; the view keeps its picture when a copy has to wait; the copy that was held back is not made; a copy is made each time the view says it is drawn; a new view counts as drawn like the one before it; iOS waits for its view too; Android does not wait; whatever the view says counts as drawn; a view that says it is no longer drawn is not heard; a widget that is gone still listens to its view; a view that was replaced is still listened to; a call the widget does not know is answered.
+- `SecureRegion`, nesting and layers: a hero in a region flies; a region inside another is left out of its copies; is only in its copies (the first design of this round); copies on its own as well; a layer keeps its empty engine layer inside another region; a layer that changed places does not say so; a layer does not look where it is when a scene is put together; a layer forgets that it was part of another region, or that it was on its own; its own copies count as scenes it was taken into; a follower with nothing to follow counts as drawn; any unlinked follower counts as not drawn; nothing looks again below a follower; annotations below a region are never found; are looked for below a follower that cannot answer; only followers right below the region are looked at; any follower stops the search.
+- `SecureRegion`, size: a child too wide, too high, with too many pixels is copied; a child as long as a copy can be is refused; a region that is part of another is held to the limit; the error is reported every time; never again; a copy asked for while the child is not drawn ends the error; the view keeps its picture when the child gets too large.
+- `ObscuredRegion`: outer method not passed through a revealed region; hidden child interactive; hidden child readable by accessibility; hidden child focusable; a hero in the child flies; a hero in a revealed child flies; controller does not watch the app, when it starts revealed, when it is revealed later, when it is only listened to; controller keeps watching after `dispose`; `inactive` hides; `paused` does not; content is revealed while the app is off screen; the report of a hidden app on its way back hides; a watch that was stopped still hides; blur not clipped; blur stops growing at 24.
 - `ObscuredText`: mask that hides nothing shows everything; readable copy also paints hidden runs; money mask keeps separators; money mask misses numerals that are not digits; a range the wrong way round is dropped; an empty range hides the character it is in.
 
 **What the survivors were worth.** The mutations that survived a run on the way here were of two kinds. Some were two checks of the same condition, each sufficient alone; one of each pair was removed. Two pointed at tests that passed for the wrong reason, and one of those at a leak:
 
-- Removing the reset of the engine layer of a region that moves into another one broke no test. The only test that moved a region also changed its position, which repaints it. A test that moves it without a repaint (same size, same place) passed in that direction and failed in the other one: the child of a region that left another region, unrepainted, was in Flutter's own scene. That is the `detach` rule under *A region inside another one*. The path only exists with the nesting of this round and was never in a pushed commit.
+- Removing the reset of the engine layer of a region that moves into another one broke no test. The only test that moved a region also changed its position, which repaints it. A test that moves it without a repaint (same size, same place) passed in that direction and failed in the other one: the child of a region that left another region, unrepainted, was in Flutter's own scene. That became the `detach` rule of the second round, since replaced by the one under *Moving between the two*. The path only exists with the nesting of that round and was never in a pushed commit.
 - Removing the look below a follower after every frame broke no test either. The test rebuilt the whole page, which re-attached the region's layer and told the region by another route. It now changes the target alone, from inside its own repaint and relayout boundary.
+
+In the third round three mutations survived the first run. One was not a breakage and left the list: giving up the engine layer on the way out of a region as well as on the way in changes nothing that can be seen. The other two pointed at tests that were missing:
+
+- Keeping the empty engine layer of a region that moves into another one broke no test, although the tests copy the outer region again after the move. When the outer region is painted again Flutter uses what it kept of the *repaint boundary* around the inner one, made in the first copy with the child in it, and never asks the inner layer. It asks when that boundary is put somewhere else without being painted again. A test now moves the inner region along inside the outer one; without the line the child is missing from the copy.
+- Reporting an error when the view to empty is gone broke no test. A test now takes the view away and hides the app.
 
 ### iOS native (`example/ios/RunnerTests`)
 
@@ -354,21 +392,22 @@ The Android view has no unit tests (CI does not run any for the plugin's Android
 
 ### On emulators and the simulator
 
-Rows marked † were run again with the code as it was after the first review, rows marked ‡ with the code as it is after the second.
+Rows marked † were run again with the code as it was after the first review, rows marked ‡ with the code as it was after the second, and rows marked § with the code as it is after the third, in a release build.
 
 | Check | Android 16 (API 36) | Android 11 (API 30) | iOS simulator (iOS 26.2) |
 |---|---|---|---|
-| Hidden state on the display: sharp `$`, `/`, `-`, last four digits; the rest blurred † | OK | OK | OK |
+| Hidden state on the display: sharp `$`, `/`, `-`, last four digits; the rest blurred † § | OK | OK († only) | OK († only) |
 | Automatic fill matches the card, no `backgroundColor` given † | OK | OK | n/a (see-through) |
 | Both nestings look alike | OK | OK | OK |
 | First reveal after a fresh install shows the values at +1 s and +3 s | OK | OK | OK at +3 s |
-| Reveal shows the values at +1 s and +3 s † | OK | OK | OK |
-| System screenshot, hidden and revealed † | Black rectangles | None taken | n/a |
-| Screen recording, revealed † | Black rectangles | Black rectangles | n/a |
+| Reveal shows the values at +1 s and +3 s † § | OK | OK († only) | OK († only) |
+| System screenshot, hidden and revealed † § | Black rectangles | None taken († only) | n/a |
+| Screen recording, revealed † § | Black rectangles | Black rectangles († only) | n/a |
 | Revealed values are displayed ‡ | OK | not rerun | OK, through the canvas the view now checks for |
 | Recents thumbnail after leaving with values revealed ‡ | Black rectangles | not rerun | n/a |
-| Back in the app after leaving with values revealed † ‡ | Hidden at +1 s and +3 s | Hidden at +1 s and +3 s († only) | Hidden at +0.7 s and +2.2 s; no revealed value in any frame of a recording of the return († only) |
+| Back in the app after leaving with values revealed † ‡ § | Hidden at +1 s and +3 s; revealed again by the eye afterwards (§) | Hidden at +1 s and +3 s († only) | Hidden at +0.7 s and +2.2 s; no revealed value in any frame of a recording of the return († only) |
 | No call fails with `draw_failed`, and nothing is reported, while a page covers the regions and while the app leaves and returns ‡ | OK (log) | not run | n/a |
+| The app's whole log while it is opened, revealed, captured, left and returned to: no failed switch of the OpenGL context, no error from Flutter, no `draw_failed` § | OK | not run | n/a |
 | Route push and pop with the page transition † | No ghost regions; regions do not fade with the page; on the way back the values are there from the first frame recorded | not rerun | On the way back the values are there from the first frame recorded |
 | Forced right-to-left interface † | not run | not run | Copies in place, with and without the left-to-right attributes |
 | Release build (lint, R8) † | Builds; same captures as the debug build | | |
@@ -383,6 +422,7 @@ Android 12L (API 32) behaved like Android 16 with the first version of the nativ
 | After the first review | No value in the first frame; the hidden ones two frames later | No value in the first frame; the hidden ones in the next |
 | After the first review, values left revealed behind the cover | The values are there in the first frame recorded | No value in the first frame; the values in the next |
 | After the second review | As after the first | As after the first |
+| After the third review | No value in the first frame; the hidden ones six frames later, the copy now waiting for the view to be drawn (a debug build, on a busy machine) | No value in the first two frames recorded; the hidden ones in the next |
 
 The simulator does not enforce secure layers for host-level screenshots, so capture behavior on iOS rests on the native snapshot test above and on the device check below.
 
@@ -399,7 +439,52 @@ iPhone 13, iOS 27.2.1, release build of the example app at `a004ddd` (the code a
 
 Nothing was reported against the two checks that came before those: the values blurred on screen until the eye is tapped, and a screenshot with the values hidden.
 
+The iPhone has not run the code of the third round. Nothing in that round touches the Swift side or what iOS captures; what changed in Dart for both platforms (the rule for a region that changes places, heroes in an `ObscuredRegion`, a view that cannot be emptied, the error about size) is covered by the Dart tests, which run every case for iOS and for Android.
+
 What this adds to the simulator runs: on a device, and on an iOS version later than the one the native tests ran on (26.2), the secure field still has a canvas the view recognizes (a revealed value is displayed, which it is not without one), and the system leaves that canvas out of screenshots and recordings.
+
+### The crash on the Galaxy Note 9
+
+Galaxy Note 9 (SM-N960U1), Android 10, Adreno 630; Flutter 3.50.4, which draws with Impeller on OpenGL ES there. The first launch of the example after it was installed stopped as the per-widget page opened:
+
+```
+E libEGL  : eglMakeCurrentImpl:1317 error 3002 (EGL_BAD_ACCESS)
+E flutter : [ERROR:flutter/impeller/toolkit/egl/egl.cc(56)] EGL Error: Bad Access (12290) in ../../../flutter/impeller/toolkit/egl/context.cc:55
+F flutter : [FATAL:flutter/impeller/renderer/backend/gles/render_pass_gles.cc(1010)] Check failed: result. Must be able to encode GL commands without error.
+```
+
+(A release build gets a few steps further, through `Could not build pipeline vertex descriptors` and an incomplete framebuffer, and stops at the same check in `blit_pass_gles.cc(88)`.)
+
+**Reproducing it.** Not every launch: 6 of the 39 launches made with builds from before the fix, and five of the six right after an install, which empties the app's shader cache. A variant that made copies in a loop from three seconds after the start never crashed (6 launches). So it was neither the copies as such nor the device's driver, but something about the first frames.
+
+**Finding it.** A profile build with trace markers around the copy steps, started with `--trace-systrace`, and `atrace` with the scheduler events gave one crashing launch on record. In it:
+
+| Time (ms) | Thread | What |
+|---|---|---|
+| 0 | raster | Starts drawing the frame before the first one with native views. 39 of its 42 ms go to compiling a shader program. |
+| 3 to 15 | platform (Dart runs there) | The native views are created; the next frame, the first to hold two of them and the first to paint their children, is built and queued; five `Scene.toImage` calls follow, each returning at once: queued for the raster thread behind that frame. The thread then goes idle. |
+| 41.9 | raster | Finishes, starts the queued frame, prerolls the two views, and merges its task queue into the platform thread's (`MergeWithLease`). |
+| 42.1 | raster | Loses its processor, 160 µs into that frame, before it has released the OpenGL context. |
+| 42.1 | platform | Wakes up on that same processor and takes the first waiting copy: `LayerTree::Flatten`, then `DoMakeRasterSnapshot`, 220 µs later. The context is still the raster thread's: `EGL_BAD_ACCESS`, and the abort. |
+| 43.8 | raster | Gets a processor again. |
+
+The engine code that makes this possible is under [Copies wait for the view](#copies-wait-for-the-view).
+
+**Checking the fix.** The same markers show, launch by launch, whether a copy was rasterized inside its `toImage` call or left waiting in the raster queue, and on which thread each frame was drawn.
+
+| | Builds before the fix | Builds with it |
+|---|---|---|
+| Launches that crashed | 6 of 39 | 0 of 34 |
+| Copies left waiting while the threads changed places, in the launches that were traced | all five of the page in each of 4 launches; in a scenario that also covers the page and uncovers it, 5 to 7 of 15 in each of 3 launches | none: 100 copies in 14 launches, each rasterized inside its call |
+| With the processors kept busy (twelve busy loops for the first 16 s) | 1 of 8 launches crashed | 0 of 8 |
+
+Every launch in the table followed a fresh install. Twenty-four of the 34 were profile builds with the trace markers. The last ten were the release build of the example as it is in the repository, driven with input events over `adb`: open the per-widget page, go back, open it again, send the app to the background, bring it back. Their logs hold no failed switch of context and no error from Flutter.
+
+The scenario opens the example on the per-widget page, covers it with a page that keeps animating for five seconds (frames without a native view, so the threads part again) and uncovers it (they merge again), then sends the app to the background and brings it back. With the fix the reports of each view read `true`, `false`, `true` at every merge, and the copies follow the last of them; when the page is covered the views report `false` about eight frames before the threads part.
+
+One thing the scenario showed that was not expected: sending the app to the background does not make the threads part. While the page with the native views is in front, Flutter draws into an `ImageReader` and its surface is not torn down with the window.
+
+What the emulators could and could not have shown: none of the emulator runs of the earlier rounds crashed, on any API level. Emulators draw through another OpenGL stack and with other timing, and the log filter of those runs dropped `EGL Error` lines, which an emulator prints all the time; a failed switch of context that did not end in a crash would have gone unseen there. The run of the final build on the Android 16 emulator (rows marked § above) kept every line the app logged: there is no failed switch in it.
 
 ### The first-reveal investigation
 
@@ -453,9 +538,48 @@ Also changed in this round, without a finding behind it:
 
 The reviewer's own tests (94, in a scratch copy) were run against the final code: 83 pass. The 11 that fail each assert one of the documented limits above: six for M1, four for the copy on every frame with a follower inside a region, one for M8.
 
+## Review of the third version
+
+A third independent review, of the code as it was after the second one (commit `a004ddd`), set out to break the fixes of the second: 50 tests of its own, of which 12 failed on purpose. It found two issues it rated critical, three minor ones, and five statements in the documentation that the code did not meet.
+
+| # | Severity | Finding | What was done |
+|---|---|---|---|
+| 1 | Critical | The child of a `SecureRegion` went into Flutter's own scene after the region left another region while neither was drawn, if the app had taken a picture of it in between: all 200 pixels of the test, on screen for as long as Flutter kept the layer. The two rules of the second round only acted on `attach` and `detach`, and neither happens there. | The layer looks at where it is each time a scene is put together; see *Moving between the two*. The reviewer's six reproductions (offstage and in a tab that is not shown, on both platforms; under a page that slides away; a picture taken from outside) fail before and pass after, and three of them are in the test suite. |
+| 2 | Critical by its effect (a hidden value on screen), narrow | A `Hero` in the child of an `ObscuredRegion` that was already flying when the child was hidden went on showing the value until it landed: for the rest of a transition, or for as long as a back swipe is held. | A `Hero` inside an `ObscuredRegion` no longer flies at all, as inside a `SecureRegion`. A `Hero` around the region does, and is hidden in mid-flight with the rest; tested. The reviewer's three reproductions pass. |
+| 3 | Minor | A `clear` that failed was never tried again: the view counted as empty from the moment the call was made. | It counts as holding its picture until a `clear` succeeds, so every later occasion empties it again, and the app being resumed looks at it. The reviewer's test asks for more: that the view is emptied by itself once the surface works again. Nothing tells the region when that is, and a timer was left out for a failure nobody has seen on a device; the limit is in the README. |
+| 4 | Minor | The error about a child that is too large was reported again without the child having fitted in between, after a copy had been asked for while the region was not drawn. | Only a child that is drawn and fits ends the error. |
+| 5 | Minor | The design document said a listener of a controller may dispose of it during a notification. It may not, like any `ChangeNotifier`. | The sentence is corrected; see *The controller and the app*. |
+
+Statements corrected with those findings: "never painted into Flutter's own surface" and "nothing made of it in the other situation is reused" hold again with finding 1 fixed; the oversize error (4); the listener (5); `endOfFrame`, which a frame forced while the app is off screen completes early (the reveal is then refused, which is the safe outcome, and the README now says to read `isObscured`); heroes (2); and what happens when emptying the view fails (3).
+
+What the review tried and could not break: a repaint boundary with a region in it moved as a unit; a region moved between two outer regions and out; into a place that is not drawn and then shown; `SnapshotWidget`s above, between and below two regions in every mode; frames that are painted and not composited; `OverlayPortal`; followers and their targets; several changes in one frame; regions three deep; heroes inside and around regions; the stale-picture scenarios of the first review; copying a text that was selected before it was hidden; the controller's rules about the app; a hidden child being out of reach of the keyboard, the pointer and accessibility; 1 500 random sets of ranges against an independent model of the masks. It read the Swift and Kotlin code and found nothing.
+
+Its tests were run against the final code, with the fake native view of its helpers taught to report `composited` as the Android view now does: 47 of the 49 the test runner counts pass. The two that fail assert the limit under finding 3 and the sentence under finding 5 as it used to read.
+
+Also changed in this round, without a finding behind it: the wait for the native view on Android (see [The crash on the Galaxy Note 9](#the-crash-on-the-galaxy-note-9)).
+
 ## Open items
 
-1. **A physical Android phone** has not been checked, only emulators (API 30, 32 and 36). Preferably one on which Flutter uses Vulkan: black rectangles in screenshots and recordings, correct colors, no flicker while scrolling. The iPhone checks are done; see *On a device*.
+1. **On the Galaxy Note 9**, what the screen and the captures show has not been looked at yet: the runs there were read from logs and traces, without pictures of the screen. To check by eye: the hidden and the revealed values, the fill of the regions against the card, no flicker while scrolling, a screen recording (black rectangles), a system screenshot (Android 10 is expected to refuse it while a region is visible), the recents card, and the return to the app. A phone on which Flutter draws with Vulkan has not been tried either; the emulators and the Note 9 all use OpenGL ES.
 2. **Android 11 and older** refuse the whole screenshot while a region is visible. That is the platform's behavior for any secure layer and is documented, but apps may want to know before adopting the widget.
 3. **`semanticsLabel`** defaults to the English word "Hidden". Apps pass a translation.
-4. **`SecureRegion` stays experimental** in the dartdoc, the README and the changelog for its first release. The iOS side rests on how UIKit builds a secure text field, which only the versions tried here vouch for (iOS 26.2 on the simulator, 27.2.1 on a device), and no physical Android phone has been checked. Where the field has no canvas the view recognizes, the region stays empty and says so (`no_secure_canvas`).
+4. **`SecureRegion` stays experimental** in the dartdoc, the README and the changelog for its first release. The iOS side rests on how UIKit builds a secure text field, which only the versions tried here vouch for (iOS 26.2 on the simulator, 27.2.1 on a device). The Android side rests on the embedding placing a Hybrid Composition view again for every frame that holds it, which is how the view knows that Flutter is drawing it. Where either stops being true the region stays empty: on iOS it says so (`no_secure_canvas`), on Android it does not.
+5. **The race in Flutter's engine** is not reported upstream yet. Whether to report it is the maintainer's call; a draft follows.
+
+### Draft of a report for flutter/flutter
+
+> **Android, Impeller on OpenGL ES: a raster task queued behind the first frame with a Hybrid Composition view runs before the raster thread has released the EGL context, and the app aborts**
+>
+> Seen with Flutter 3.50.4 (engine `fd84ba6db8`) on a Galaxy Note 9 (SM-N960U1, Android 10, Adreno 630), in about one launch in six of an app that calls `Scene.toImage` right after the frame that first shows a platform view created with `initExpensiveAndroidView`. Most often on the first launch after an install, when the frame before is slow.
+>
+> ```
+> E libEGL  : eglMakeCurrentImpl:1317 error 3002 (EGL_BAD_ACCESS)
+> E flutter : [ERROR:flutter/impeller/toolkit/egl/egl.cc(56)] EGL Error: Bad Access (12290) in ../../../flutter/impeller/toolkit/egl/context.cc:55
+> F flutter : [FATAL:flutter/impeller/renderer/backend/gles/render_pass_gles.cc(1010)] Check failed: result. Must be able to encode GL commands without error.
+> ```
+>
+> What a trace with scheduler events shows: the raster thread starts the frame, `AndroidExternalViewEmbedder::PostPrerollAction` calls `RasterThreadMerger::MergeWithLease`, and the thread is descheduled right after the task queues are merged. The platform thread wakes up and runs the snapshot task that was queued behind the frame; 220 µs later it is in `DoMakeRasterSnapshot` while the context is still current on the raster thread.
+>
+> In the code: `RasterThreadMerger::MergeWithLease` merges the queues (`shared_merger_->MergeWithLease`) and only then runs `merge_unmerge_callback_`, which is where `Rasterizer` releases the context (`surface_->ClearRenderContext()`). In between, the platform thread is free to run raster tasks. `DoMakeRasterSnapshot` (`shell/common/snapshot_controller_impeller.cc`) does not look at the result of `MakeRenderContextCurrent()`, and `impeller::egl::Context::MakeCurrent` dispatches `kDidMakeCurrent` whether or not `eglMakeCurrent` succeeded, so the reactor goes on without a context. `DecrementLease` and `UnMergeNowIfLastOne` have the same order on the way back: the queues part first, the context is released afterwards.
+>
+> Possible directions: release the context before the queues are merged (and before they are unmerged); or do not dispatch `kDidMakeCurrent` on failure and fail the snapshot when the context cannot be made current.
