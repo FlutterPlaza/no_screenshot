@@ -494,20 +494,22 @@ What a capture shows in place of the child:
 
 The child is left out of the Android recents thumbnail and of the iOS app switcher as well. On other platforms it is shown unprotected; check `SecureRegion.isSupported` and fall back to `SecureWidget` there if the whole window should be protected instead.
 
-**How it works.** The operating system can only leave out content it draws itself, so the child is never painted into Flutter's own surface. It is rasterized off screen and displayed by a small native view the system keeps out of captures (a secure text-field layer on iOS, a secure `SurfaceView` on Android). The child stays in the widget tree, so layout, gestures, focus and semantics work as usual. If the copy cannot be made or delivered, the region goes empty rather than showing the child where it could be captured.
+**How it works.** The operating system can only leave out content it draws itself, so the child is never painted into Flutter's own surface. It is rasterized off screen and displayed by a small native view the system keeps out of captures (a secure text-field layer on iOS, a secure `SurfaceView` on Android). The child stays in the widget tree, so layout, gestures, focus and semantics work as usual.
+
+The native view only ever holds a picture of the child as it is being drawn. It is emptied when the copy cannot be made or delivered, when the app leaves the screen, and when the child stops being drawn (under another page, in a tab that is not selected, scrolled out of view), so the region goes empty rather than showing the child where it could be captured, or as it looked before it was hidden.
 
 **Limitations.**
 
 - The region is a platform view. On Android it uses Hybrid Composition, which slows down rendering of the whole Flutter view while a region is on screen.
 - On Android the region is an opaque rectangle. It is filled with `backgroundColor` or, when that is not set, with the color of the nearest ancestor that paints a plain one (a `Material`, a `ColoredBox`, a `DecoratedBox`). Set `backgroundColor` where that guess is wrong, over a gradient or an image for example. The rectangle does not fade with route transitions, and ink splashes do not show through it.
-- The native copy trails the child by a frame or two. The region is empty until the first copy arrives, and again for a moment each time the app comes back to the foreground. Use it for content that is static or changes occasionally, not for animations or video.
-- The child is clipped to its bounds, and must not contain platform views or textures.
+- The native copy trails the child by a frame or two. The region is empty until the first copy arrives, and again for a moment each time it comes back on screen: when the app returns to the foreground, when the page above it is closed, when its tab is selected, when it scrolls back into view. Use it for content that is static or changes occasionally, not for animations or video.
+- The child is clipped to its bounds, and must not contain platform views or textures. A `SecureRegion` inside another one is simply part of it.
 - Overlays the child opens elsewhere (menus, tooltips, text selection handles) are ordinary Flutter content and are not protected.
 - iOS apps running on a Mac ("Designed for iPad") are shown normally but not protected.
 
 #### ObscuredRegion: hide a value until the user reveals it
 
-`ObscuredRegion` protects against people reading the screen over the user's shoulder: its child is blurred beyond recognition until the user taps it. It works on every platform.
+`ObscuredRegion` protects against people reading the screen over the user's shoulder: its child is blurred until the user taps it, more strongly the larger it is, so that a headline amount is as unreadable as a line of small print. It works on every platform.
 
 ```dart
 import 'package:no_screenshot/obscured_region.dart';
@@ -532,7 +534,7 @@ ObscuredRegion(controller: controller, child: Text(balance)),
 ObscuredRegion(controller: controller, child: Text(accountNumber)),
 ```
 
-The value is hidden again whenever the app leaves the foreground. While hidden, the child keeps its state, cannot be tapped or selected, and is replaced by `semanticsLabel` (`'Hidden'` unless you pass a translation) for screen readers.
+The value is hidden again whenever the app leaves the screen. The controller sees to that itself, so a value revealed on one page is not found revealed on it the next day, whether or not the page was open when the user left the app. While hidden, the child keeps its state, cannot be tapped, focused or selected, and is replaced by `semanticsLabel` (`'Hidden'` unless you pass a translation) for screen readers. A field that is being typed in gives up the keyboard when it is hidden.
 
 **Choosing how the child is hidden.** Blur is the default; pass another `method`, or write your own:
 
@@ -569,6 +571,8 @@ ObscuredRegion(method: const BlackBar(), child: Text(iban))
 
 > **Note:** A blur keeps a value from people, not from software. The blurred picture is still on screen, a screenshot contains it, and a short number can in principle be worked out from it. Where that matters, put the value in a `SecureRegion` as well (see below) or use a method that does not paint the child, such as `ObscuringMethod.dots()`.
 
+> **Note:** A method changes what Flutter paints. A native view inside the child (a map, a web view, a video) is drawn by the platform and is not blurred; hide such a child with `ObscuringMethod.dots()` or `ObscuringMethod.placeholder()`, which do not paint it at all.
+
 #### ObscuredText: hide a text, keep its format readable
 
 `ObscuredText` hides a text the way payroll and banking apps do: the currency symbol of an amount or the separators of a date stay readable, and the value itself is blurred in place, so nothing moves when it is revealed.
@@ -588,7 +592,7 @@ The `mask` decides which characters are hidden:
 | Mask | Hides | Leaves readable |
 |---|---|---|
 | `ObscuringMask.all` (default) | Everything | Nothing |
-| `ObscuringMask.money` | The amount, from its first digit to its last | The currency symbol or code, and a sign |
+| `ObscuringMask.money` | The amount, from its first digit to its last (fractions such as `½` included) | The currency symbol or code, and a sign |
 | `ObscuringMask.date` | Digits and letters | The separators |
 | `ObscuringMask.ssn` | Digits and letters | The separators |
 | `ObscuringMask.phone` | Digits and letters | `+`, brackets, dashes and spaces |
