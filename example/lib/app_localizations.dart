@@ -71,6 +71,27 @@ class AppLocalizations {
       'openSecureWidgetDemo': 'Open SecureWidget Demo',
       'secureWidgetDemoSubtitle':
           'Opens a page wrapped in SecureWidget (blur mode)',
+      'perWidgetSectionTitle': 'Per-Widget Protection Demo',
+      'perWidgetSubtitle': 'Experimental: protect a single widget',
+      'openPerWidgetDemo': 'Open Per-Widget Demo',
+      'perWidgetDemoSubtitle':
+          'Values hidden until revealed, and kept out of captures',
+      'perWidgetDemoTitle': 'Per-Widget Protection Demo',
+      'perWidgetDemoBody':
+          'The values stay hidden until you tap one or the eye: the amount is blurred behind its currency symbol, the date and the numbers behind their separators. Hidden or revealed, a screenshot or a screen recording leaves them out, while everything else is captured.',
+      'perWidgetDemoUnsupported':
+          'On this platform the values are only hidden on screen: keeping a single widget out of captures needs iOS or Android.',
+      'perWidgetProfile': 'Pay statement',
+      'perWidgetName': 'Employee',
+      'perWidgetBalance': 'Net pay',
+      'perWidgetSsn': 'Social security number',
+      'perWidgetDob': 'Date of birth',
+      'perWidgetAccount': 'Card number',
+      'perWidgetAddress': 'Home address',
+      'perWidgetChange': 'Change the net pay',
+      'perWidgetShow': 'Show values',
+      'perWidgetHide': 'Hide values',
+      'perWidgetHidden': 'Hidden',
       'perRouteSectionTitle': 'Per-Route Protection Demo',
       'perRouteSubtitle': 'Different protection per named route',
       'openPerRouteDemo': 'Open Per-Route Demo',
@@ -147,6 +168,26 @@ class AppLocalizations {
       'openSecureWidgetDemo': 'فتح عرض SecureWidget',
       'secureWidgetDemoSubtitle':
           'يفتح صفحة مغلفة بـ SecureWidget (وضع الضبابية)',
+      'perWidgetSectionTitle': 'عرض الحماية لكل ودجت',
+      'perWidgetSubtitle': 'تجريبي: حماية ودجت واحد',
+      'openPerWidgetDemo': 'فتح عرض الحماية لكل ودجت',
+      'perWidgetDemoSubtitle': 'قيم مخفية حتى إظهارها، ولا تظهر في اللقطات',
+      'perWidgetDemoTitle': 'عرض الحماية لكل ودجت',
+      'perWidgetDemoBody':
+          'تبقى القيم مخفية حتى تضغط على إحداها أو على أيقونة العين: المبلغ مموّه خلف رمز عملته، والتاريخ والأرقام خلف فواصلها. وسواء كانت مخفية أو ظاهرة فإنها لا تظهر في لقطة الشاشة أو تسجيلها، بينما يُلتقط كل ما عداها.',
+      'perWidgetDemoUnsupported':
+          'على هذه المنصة تُخفى القيم على الشاشة فقط: استبعاد ودجت واحد من اللقطات يتطلب iOS أو Android.',
+      'perWidgetProfile': 'كشف الراتب',
+      'perWidgetName': 'الموظف',
+      'perWidgetBalance': 'صافي الراتب',
+      'perWidgetSsn': 'رقم الضمان الاجتماعي',
+      'perWidgetDob': 'تاريخ الميلاد',
+      'perWidgetAccount': 'رقم البطاقة',
+      'perWidgetAddress': 'عنوان المنزل',
+      'perWidgetChange': 'تغيير صافي الراتب',
+      'perWidgetShow': 'إظهار القيم',
+      'perWidgetHide': 'إخفاء القيم',
+      'perWidgetHidden': 'مخفي',
       'perRouteSectionTitle': 'عرض الحماية حسب المسار',
       'perRouteSubtitle': 'حماية مختلفة لكل مسار مسمى',
       'openPerRouteDemo': 'فتح عرض حسب المسار',
@@ -259,6 +300,42 @@ class AppLocalizations {
       _localizedValues[locale.languageCode]!['openSecureWidgetDemo']!;
   String get secureWidgetDemoSubtitle =>
       _localizedValues[locale.languageCode]!['secureWidgetDemoSubtitle']!;
+  String get perWidgetSectionTitle =>
+      _localizedValues[locale.languageCode]!['perWidgetSectionTitle']!;
+  String get perWidgetSubtitle =>
+      _localizedValues[locale.languageCode]!['perWidgetSubtitle']!;
+  String get openPerWidgetDemo =>
+      _localizedValues[locale.languageCode]!['openPerWidgetDemo']!;
+  String get perWidgetDemoSubtitle =>
+      _localizedValues[locale.languageCode]!['perWidgetDemoSubtitle']!;
+  String get perWidgetDemoTitle =>
+      _localizedValues[locale.languageCode]!['perWidgetDemoTitle']!;
+  String get perWidgetDemoBody =>
+      _localizedValues[locale.languageCode]!['perWidgetDemoBody']!;
+  String get perWidgetDemoUnsupported =>
+      _localizedValues[locale.languageCode]!['perWidgetDemoUnsupported']!;
+  String get perWidgetProfile =>
+      _localizedValues[locale.languageCode]!['perWidgetProfile']!;
+  String get perWidgetName =>
+      _localizedValues[locale.languageCode]!['perWidgetName']!;
+  String get perWidgetBalance =>
+      _localizedValues[locale.languageCode]!['perWidgetBalance']!;
+  String get perWidgetSsn =>
+      _localizedValues[locale.languageCode]!['perWidgetSsn']!;
+  String get perWidgetDob =>
+      _localizedValues[locale.languageCode]!['perWidgetDob']!;
+  String get perWidgetAccount =>
+      _localizedValues[locale.languageCode]!['perWidgetAccount']!;
+  String get perWidgetAddress =>
+      _localizedValues[locale.languageCode]!['perWidgetAddress']!;
+  String get perWidgetChange =>
+      _localizedValues[locale.languageCode]!['perWidgetChange']!;
+  String get perWidgetShow =>
+      _localizedValues[locale.languageCode]!['perWidgetShow']!;
+  String get perWidgetHide =>
+      _localizedValues[locale.languageCode]!['perWidgetHide']!;
+  String get perWidgetHidden =>
+      _localizedValues[locale.languageCode]!['perWidgetHidden']!;
   String get perRouteSectionTitle =>
       _localizedValues[locale.languageCode]!['perRouteSectionTitle']!;
   String get perRouteSubtitle =>

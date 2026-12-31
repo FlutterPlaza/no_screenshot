@@ -5,9 +5,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:no_screenshot/no_screenshot.dart';
+import 'package:no_screenshot/obscured_region.dart';
+import 'package:no_screenshot/obscured_text.dart';
 import 'package:no_screenshot/overlay_mode.dart';
 import 'package:no_screenshot/screenshot_snapshot.dart';
 import 'package:no_screenshot/secure_navigator_observer.dart';
+import 'package:no_screenshot/secure_region.dart';
 import 'package:no_screenshot/secure_widget.dart';
 
 import 'app_localizations.dart';
@@ -496,6 +499,22 @@ class _HomePageState extends State<HomePage> {
               ],
             ),
           ],
+          const SizedBox(height: 16),
+          _buildSection(
+            title: l.perWidgetSectionTitle,
+            subtitle: l.perWidgetSubtitle,
+            children: [
+              _FeatureButton(
+                label: l.openPerWidgetDemo,
+                subtitle: l.perWidgetDemoSubtitle,
+                onPressed: () {
+                  Navigator.of(context).push(MaterialPageRoute(
+                    builder: (_) => const _PerWidgetDemoPage(),
+                  ));
+                },
+              ),
+            ],
+          ),
         ],
       ),
     );
@@ -751,6 +770,171 @@ class _SecureWidgetDemoPage extends StatelessWidget {
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+// ── Per-Widget Demo ───────────────────────────────────────────────────
+
+/// A pay statement whose values stay hidden until revealed (ObscuredText,
+/// ObscuredRegion) and, hidden or revealed, out of screenshots and recordings
+/// (SecureRegion). The rest of the page stays visible and capturable.
+class _PerWidgetDemoPage extends StatefulWidget {
+  const _PerWidgetDemoPage();
+
+  @override
+  State<_PerWidgetDemoPage> createState() => _PerWidgetDemoPageState();
+}
+
+class _PerWidgetDemoPageState extends State<_PerWidgetDemoPage> {
+  // One controller for all the values, so the eye button reveals them
+  // together. They are hidden again 30 seconds later.
+  final _reveal = ObscuredRegionController(
+    autoObscureAfter: const Duration(seconds: 30),
+  );
+  int _netPay = 4250;
+
+  @override
+  void dispose() {
+    _reveal.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = AppLocalizations.of(context);
+    final theme = Theme.of(context);
+    final valueStyle = theme.textTheme.titleMedium;
+
+    Widget row(String label, Widget value) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Row(
+          children: [
+            Expanded(child: Text(label)),
+            const SizedBox(width: 16),
+            value,
+          ],
+        ),
+      );
+    }
+
+    // Hidden until revealed, with the part of the text that says what it is
+    // left readable, and kept out of captures either way.
+    Widget sensitive(
+      String value,
+      ObscuringMask mask, {
+      String? obscuringCharacter,
+    }) {
+      return SecureRegion(
+        child: ObscuredText(
+          value,
+          mask: mask,
+          obscuringCharacter: obscuringCharacter,
+          controller: _reveal,
+          semanticsLabel: l.perWidgetHidden,
+          style: valueStyle,
+        ),
+      );
+    }
+
+    final thousands = _netPay ~/ 1000;
+    final rest = (_netPay % 1000).toString().padLeft(3, '0');
+
+    return Scaffold(
+      appBar: AppBar(title: Text(l.perWidgetDemoTitle)),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Text(l.perWidgetDemoBody, style: theme.textTheme.bodyLarge),
+          if (!SecureRegion.isSupported) ...[
+            const SizedBox(height: 8),
+            Text(l.perWidgetDemoUnsupported, style: theme.textTheme.bodySmall),
+          ],
+          const SizedBox(height: 16),
+          Card(
+            color: theme.colorScheme.surfaceContainerHigh,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+              child: DefaultTextStyle.merge(
+                style: valueStyle,
+                child: Column(
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(child: Text(l.perWidgetProfile)),
+                        ListenableBuilder(
+                          listenable: _reveal,
+                          builder: (context, _) => IconButton(
+                            tooltip: _reveal.isObscured
+                                ? l.perWidgetShow
+                                : l.perWidgetHide,
+                            icon: Icon(_reveal.isObscured
+                                ? Icons.visibility
+                                : Icons.visibility_off),
+                            onPressed: _reveal.toggle,
+                          ),
+                        ),
+                      ],
+                    ),
+                    DefaultTextStyle.merge(
+                      style: theme.textTheme.bodyMedium,
+                      child: Column(
+                        children: [
+                          row(l.perWidgetName,
+                              Text('Jane Appleseed', style: valueStyle)),
+                          row(
+                            l.perWidgetBalance,
+                            sensitive(
+                                '\$$thousands,$rest.00', ObscuringMask.money),
+                          ),
+                          row(
+                            l.perWidgetSsn,
+                            sensitive('078-05-1120', ObscuringMask.ssn),
+                          ),
+                          row(
+                            l.perWidgetDob,
+                            sensitive('04/23/1987', ObscuringMask.date),
+                          ),
+                          row(
+                            l.perWidgetAccount,
+                            sensitive(
+                              '4242 4242 4242 4242',
+                              ObscuringMask.cardNumber,
+                              obscuringCharacter: '•',
+                            ),
+                          ),
+                          // Any widget can be hidden, not only a text, and
+                          // the two widgets nest either way around.
+                          row(
+                            l.perWidgetAddress,
+                            ObscuredRegion(
+                              controller: _reveal,
+                              semanticsLabel: l.perWidgetHidden,
+                              child: SecureRegion(
+                                child: Text(
+                                  '1 Infinite Loop\nCupertino, CA 95014',
+                                  textAlign: TextAlign.end,
+                                  style: valueStyle,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          FilledButton(
+            onPressed: () => setState(() => _netPay += 125),
+            child: Text(l.perWidgetChange),
+          ),
+        ],
       ),
     );
   }

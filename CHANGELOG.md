@@ -1,5 +1,9 @@
 ## Unreleased
 
+- feat(ios, android): added `SecureRegion` (experimental), a widget that keeps only its child out of screenshots and screen recordings while the rest of the screen stays capturable ([#164](https://github.com/FlutterPlaza/no_screenshot/issues/164)). The child is rasterized off screen and shown through a small native view the system leaves out of captures: on iOS the region is simply missing from the capture, on Android it is a black rectangle (Android 11 and older refuse the whole screenshot). The region is emptied when the app leaves the foreground and whenever a copy fails. See the README for the limitations.
+- feat: added `ObscuredRegion` and `ObscuredRegionController`, which hide a value on screen until the user taps to reveal it, so it cannot be read over their shoulder. The value is blurred by default; `ObscuringMethod` offers dots, a placeholder or a builder instead, and can be extended with a method of your own. Works on every platform.
+- feat: added `ObscuredText` and `ObscuringMask`, which hide a text but leave readable the part that says what it is: the currency symbol of an amount (`ObscuringMask.money`), the separators of a date or an identification number (`date`, `ssn`, `phone`), the last four digits of a card (`cardNumber`), the domain of an email address (`email`). `alphanumeric`, `matching`, `custom` and subclasses cover other formats; a mask that finds nothing to hide hides everything.
+- `SecureRegion` combines with `ObscuredRegion` and `ObscuredText`, either way around, to keep a value from onlookers and out of captures at once.
 - fix(ios): attach screenshot protection only to the Flutter host window and only while protection is requested. Restore the window layer when protection is disabled so temporary native alert windows are not modified.
 - fix(ios): retry pending screenshot protection and refresh screen recording detection when a pre-warmed Flutter engine gets a host window.
 

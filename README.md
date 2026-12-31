@@ -28,6 +28,8 @@ A Flutter plugin to **disable screenshots**, **block screen recording**, **detec
 | Granular callbacks | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Declarative SecureWidget | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Per-route protection policies | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Hide a single widget from captures (`SecureRegion`, experimental) | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Hide a value on screen until revealed (`ObscuredRegion`, `ObscuredText`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | LTR & RTL language support | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 > **\* Android recording detection:** On Android 15+ (API 35), uses `WindowManager.addScreenRecordingCallback` for true start/stop detection. On Android 14 (API 34), falls back to `Activity.ScreenCaptureCallback` which fires on recording start only — there is no "stop" callback. Graceful no-op on older devices.
@@ -453,6 +455,188 @@ _noScreenshot.removeAllCallbacks();
 
 > **Note:** Granular callbacks listen to `screenshotStream` internally. You still need to call `startScreenshotListening()` and/or `startScreenRecordingListening()` to activate native monitoring.
 
+### 10. Per-Widget Protection (Experimental)
+
+Everything above protects the whole window. Three widgets protect a single value instead, on their own or together:
+
+| Widget | Protects against | Platforms |
+|---|---|---|
+| `SecureRegion` | Screenshots, screen recordings and casting: only its child is left out of them | iOS, Android |
+| `ObscuredRegion` | People reading the screen: its child is blurred until the user reveals it | All |
+| `ObscuredText` | The same for a text, with the part that says what it is left readable: `$▒▒▒▒▒▒▒▒`, `▒▒/▒▒/▒▒▒▒` | All |
+
+| Hidden | Revealed | What a screenshot of either contains (Android 12+) |
+|:---:|:---:|:---:|
+| <img src="https://raw.githubusercontent.com/FlutterPlaza/no_screenshot/development/doc/gifs/per_widget_hidden_android.png" width="350" alt="A pay statement with its values blurred"> | <img src="https://raw.githubusercontent.com/FlutterPlaza/no_screenshot/development/doc/gifs/per_widget_revealed_android.png" width="350" alt="The same pay statement with its values revealed"> | <img src="https://raw.githubusercontent.com/FlutterPlaza/no_screenshot/development/doc/gifs/per_widget_screenshot_android.png" width="350" alt="A screenshot of the pay statement with black rectangles in place of the values"> |
+
+#### SecureRegion: keep one widget out of captures
+
+`SecureRegion` hides only its child from screenshots and screen recordings. The rest of the screen is captured as usual.
+
+```dart
+import 'package:no_screenshot/secure_region.dart';
+
+Row(
+  children: [
+    const Expanded(child: Text('Account number')),
+    SecureRegion(child: Text(accountNumber)),
+  ],
+)
+```
+
+What a capture shows in place of the child:
+
+| | Screenshot | Screen recording, casting |
+|---|---|---|
+| **iOS** | Nothing: whatever is behind the region | Nothing: whatever is behind the region |
+| **Android 12 and later** | A black rectangle | A black rectangle |
+| **Android 11 and older** | No screenshot at all: the system refuses to take one while a region is visible, as it does for a window protected with `screenshotOff()` | A black rectangle |
+
+The child is left out of the Android recents thumbnail and of the iOS app switcher as well. On other platforms it is shown unprotected; check `SecureRegion.isSupported` and fall back to `SecureWidget` there if the whole window should be protected instead.
+
+**How it works.** The operating system can only leave out content it draws itself, so the child is never painted into Flutter's own surface. It is rasterized off screen and displayed by a small native view the system keeps out of captures (a secure text-field layer on iOS, a secure `SurfaceView` on Android). The child stays in the widget tree, so layout, gestures, focus and semantics work as usual. If the copy cannot be made or delivered, the region goes empty rather than showing the child where it could be captured.
+
+**Limitations.**
+
+- The region is a platform view. On Android it uses Hybrid Composition, which slows down rendering of the whole Flutter view while a region is on screen.
+- On Android the region is an opaque rectangle. It is filled with `backgroundColor` or, when that is not set, with the color of the nearest ancestor that paints a plain one (a `Material`, a `ColoredBox`, a `DecoratedBox`). Set `backgroundColor` where that guess is wrong, over a gradient or an image for example. The rectangle does not fade with route transitions, and ink splashes do not show through it.
+- The native copy trails the child by a frame or two. The region is empty until the first copy arrives, and again for a moment each time the app comes back to the foreground. Use it for content that is static or changes occasionally, not for animations or video.
+- The child is clipped to its bounds, and must not contain platform views or textures.
+- Overlays the child opens elsewhere (menus, tooltips, text selection handles) are ordinary Flutter content and are not protected.
+- iOS apps running on a Mac ("Designed for iPad") are shown normally but not protected.
+
+#### ObscuredRegion: hide a value until the user reveals it
+
+`ObscuredRegion` protects against people reading the screen over the user's shoulder: its child is blurred beyond recognition until the user taps it. It works on every platform.
+
+```dart
+import 'package:no_screenshot/obscured_region.dart';
+
+ObscuredRegion(
+  child: Text('\$500.00'),
+)
+```
+
+Use an `ObscuredRegionController` to reveal several values from one button, to reveal from code (after authenticating the user, say, with `toggleOnTap: false`), or to hide the values again after a delay:
+
+```dart
+final controller = ObscuredRegionController(
+  autoObscureAfter: const Duration(seconds: 30),
+);
+
+IconButton(
+  icon: const Icon(Icons.visibility),
+  onPressed: controller.toggle,
+),
+ObscuredRegion(controller: controller, child: Text(balance)),
+ObscuredRegion(controller: controller, child: Text(accountNumber)),
+```
+
+The value is hidden again whenever the app leaves the foreground. While hidden, the child keeps its state, cannot be tapped or selected, and is replaced by `semanticsLabel` (`'Hidden'` unless you pass a translation) for screen readers.
+
+**Choosing how the child is hidden.** Blur is the default; pass another `method`, or write your own:
+
+| Method | While hidden |
+|---|---|
+| `ObscuringMethod.blur({sigma})` | The child, blurred in place. The strength follows the size of the child unless `sigma` is given |
+| `ObscuringMethod.dots({color})` | A row of dots as long as the child, which is not painted at all |
+| `ObscuringMethod.placeholder(widget)` | Any widget, in the bounds of the child, which is not painted at all |
+| `ObscuringMethod.builder((context, child) => ...)` | Whatever the builder returns |
+
+```dart
+// One of the built-in methods.
+ObscuredRegion(
+  method: const ObscuringMethod.dots(),
+  child: Text(accountNumber),
+)
+
+// A method of your own.
+class BlackBar extends ObscuringMethod {
+  const BlackBar();
+
+  @override
+  Widget build(BuildContext context, Widget child) {
+    return DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: const BoxDecoration(color: Colors.black),
+      child: child,
+    );
+  }
+}
+
+ObscuredRegion(method: const BlackBar(), child: Text(iban))
+```
+
+> **Note:** A blur keeps a value from people, not from software. The blurred picture is still on screen, a screenshot contains it, and a short number can in principle be worked out from it. Where that matters, put the value in a `SecureRegion` as well (see below) or use a method that does not paint the child, such as `ObscuringMethod.dots()`.
+
+#### ObscuredText: hide a text, keep its format readable
+
+`ObscuredText` hides a text the way payroll and banking apps do: the currency symbol of an amount or the separators of a date stay readable, and the value itself is blurred in place, so nothing moves when it is revealed.
+
+```dart
+import 'package:no_screenshot/obscured_text.dart';
+
+ObscuredText('\$4,250.00', mask: ObscuringMask.money)                // $▒▒▒▒▒▒▒▒
+ObscuredText('04/23/1987', mask: ObscuringMask.date)                 // ▒▒/▒▒/▒▒▒▒
+ObscuredText('078-05-1120', mask: ObscuringMask.ssn)                 // ▒▒▒-▒▒-▒▒▒▒
+ObscuredText('4242 4242 4242 4242', mask: ObscuringMask.cardNumber)  // ▒▒▒▒ ▒▒▒▒ ▒▒▒▒ 4242
+ObscuredText('Jane Appleseed')                                       // ▒▒▒▒▒▒▒▒▒▒▒▒▒▒
+```
+
+The `mask` decides which characters are hidden:
+
+| Mask | Hides | Leaves readable |
+|---|---|---|
+| `ObscuringMask.all` (default) | Everything | Nothing |
+| `ObscuringMask.money` | The amount, from its first digit to its last | The currency symbol or code, and a sign |
+| `ObscuringMask.date` | Digits and letters | The separators |
+| `ObscuringMask.ssn` | Digits and letters | The separators |
+| `ObscuringMask.phone` | Digits and letters | `+`, brackets, dashes and spaces |
+| `ObscuringMask.cardNumber` | All but the last four digits | The last four digits and the spaces |
+| `ObscuringMask.email` | The name, except for its first character | The first character and the domain |
+| `ObscuringMask.alphanumeric({keepFirst, keepLast})` | Letters and digits, except the first and last few asked for | Punctuation, symbols and spaces |
+| `ObscuringMask.matching(pattern)` | Whatever the pattern matches | The rest |
+| `ObscuringMask.custom((text) => ranges)` | The ranges returned | The rest |
+
+For a format of your own, combine the last three or extend `ObscuringMask`:
+
+```dart
+// A social security number with its last four digits left readable.
+ObscuredText(ssn, mask: const ObscuringMask.alphanumeric(keepLast: 4))
+
+// An IBAN with only its country code and its last four characters readable.
+class IbanMask extends ObscuringMask {
+  const IbanMask();
+
+  @override
+  Iterable<TextRange> hiddenRanges(String text) => [
+    if (text.length > 6) TextRange(start: 2, end: text.length - 4),
+  ];
+}
+
+ObscuredText(iban, mask: const IbanMask())
+```
+
+A mask that finds nothing to hide in a text hides all of it, so a value in a format it does not recognize is never shown by accident.
+
+Set `obscuringCharacter` to replace the hidden characters instead of blurring them (`•••• •••• •••• 4242`). `ObscuredText` otherwise takes the `controller`, `toggleOnTap` and `semanticsLabel` of an `ObscuredRegion`, and the usual settings of a `Text` (`style`, `textAlign`, `maxLines`, and so on).
+
+#### Together
+
+An `ObscuredRegion` or an `ObscuredText` stops onlookers but not captures: blurred or revealed, the value is ordinary screen content. A `SecureRegion` stops captures but not onlookers. Combine them, either way around, to cover both:
+
+```dart
+SecureRegion(
+  child: ObscuredText(
+    netPay,
+    mask: ObscuringMask.money,
+    controller: controller,
+  ),
+)
+```
+
+Screenshots and screen recordings then leave the value out both while it is hidden and while it is revealed, and so do the app switcher and the recents screen. The example app has a pay statement built this way.
+
 ### macOS Demo
 
 All features (screenshot protection, monitoring, and image overlay) on macOS:
@@ -502,6 +686,12 @@ The example app includes an RTL toggle to verify correct behavior:
 | **Widgets** | | |
 | `SecureWidget` | `StatefulWidget` | Declarative protection — enables on mount, disables on unmount |
 | `SecureNavigatorObserver` | `NavigatorObserver` | Per-route protection policies via named route mapping |
+| `SecureRegion` | `StatefulWidget` | Experimental — keeps only its child out of screenshots and recordings (iOS, Android) |
+| `ObscuredRegion` | `StatefulWidget` | Blurs its child, or hides it with another `ObscuringMethod`, until the user reveals it |
+| `ObscuredText` | `StatelessWidget` | A text hidden until the user reveals it, except for the part its `ObscuringMask` leaves readable |
+| `ObscuredRegionController` | `ChangeNotifier` | Reveals and hides one or more `ObscuredRegion`s and `ObscuredText`s, optionally hiding them again after a delay |
+| `ObscuringMethod` | class | How an `ObscuredRegion` hides its child: `blur` (default), `dots`, `placeholder`, `builder`, or a subclass of your own |
+| `ObscuringMask` | class | Which characters an `ObscuredText` hides: `all` (default), `money`, `date`, `ssn`, `phone`, `cardNumber`, `email`, `alphanumeric`, `matching`, `custom`, or a subclass of your own |
 | `SecureRouteConfig` | class | Configuration for a route's protection mode, blur radius, and color |
 | `OverlayMode` | enum | `none`, `secure`, `blur`, `color`, `image` |
 
