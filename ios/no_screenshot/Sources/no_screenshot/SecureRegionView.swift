@@ -87,7 +87,7 @@ final class SecureRegionView: UIView {
     /// Owns the secure canvas. Only its layer is in the layer tree; the field
     /// is never part of the view hierarchy, where it could attract password
     /// AutoFill.
-    private let secureField = UITextField()
+    let secureField = UITextField()
 
     /// Displays the pixels. Lives inside the secure canvas when `isProtected`.
     let imageLayer = CALayer()
@@ -143,6 +143,13 @@ final class SecureRegionView: UIView {
             return
         }
 
+        // Left to right whatever the direction of the app, like the field
+        // behind whole-window protection, whose canvas iOS 26 moves in a
+        // right-to-left app (flutter/flutter#175523). This field has no size,
+        // and nothing was seen to move without these two lines, but where the
+        // image ends up should not rest on that.
+        secureField.semanticContentAttribute = .forceLeftToRight
+        secureField.textAlignment = .left
         secureField.isSecureTextEntry = true
         secureField.isUserInteractionEnabled = false
         // The canvas only exists once the field has been laid out in a view.

@@ -63,6 +63,9 @@ class _FakeNativeViews {
   /// What `update` calls fail with, while not null.
   PlatformException? failUpdates;
 
+  /// What `clear` calls fail with, while not null.
+  PlatformException? failClears;
+
   final List<Map<Object?, Object?>> created = <Map<Object?, Object?>>[];
   final List<_Update> updates = <_Update>[];
 
@@ -108,6 +111,7 @@ class _FakeNativeViews {
           if (failUpdates != null) throw failUpdates!;
           updates.add(_Update(viewId, arguments));
         case 'clear':
+          if (failClears != null) throw failClears!;
           clears.add(arguments['background'] as int?);
         default:
           fail('Unexpected call ${call.method}');
@@ -188,6 +192,38 @@ void _showApp(WidgetTester tester) {
   tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
   tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
 }
+
+/// Tells Flutter about the state of the app the way the platform does, which
+/// has it pass through the states in between as well.
+Future<void> _sendLifecycle(WidgetTester tester, AppLifecycleState state) {
+  return tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+    SystemChannels.lifecycle.name,
+    SystemChannels.lifecycle.codec.encodeMessage(state.toString()),
+    (_) {},
+  );
+}
+
+/// Lets pending copies run their course, as [_settle] does, but without
+/// drawing a frame.
+Future<void> _settleWithoutFrames(WidgetTester tester) async {
+  for (int i = 0; i < 4; i++) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+  }
+}
+
+/// Draws a frame although the app is hidden, as Flutter does when the app is
+/// started in the background or its window changes size there.
+Future<void> _forceFrame(WidgetTester tester) async {
+  tester.binding.scheduleForcedFrame();
+  await tester.pump();
+}
+
+/// A page that covers the whole fake screen, and so whatever is under it.
+Route<void> _coveringPage() => PageRouteBuilder<void>(
+  pageBuilder: (_, _, _) => const ColoredBox(color: _blue),
+);
 
 /// The color Flutter itself puts on screen at [x], [y] of the fake screen.
 ///
@@ -436,6 +472,26 @@ void main() {
         debugDefaultTargetPlatformOverride = null;
       });
 
+      testWidgets('reports a native view that cannot be emptied', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        addTearDown(() => _showApp(tester));
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+
+        await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+        await _settle(tester);
+        native.failClears = PlatformException(code: 'unavailable');
+        _hideApp(tester);
+        await _settle(tester);
+
+        // Nothing more can be done about the view; what must not happen is
+        // that nobody hears of it.
+        expect(tester.takeException(), isA<PlatformException>());
+        expect(native.calls, <String>['update']);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
       testWidgets('tries a failed copy again when the app is resumed', (
         WidgetTester tester,
       ) async {
@@ -499,11 +555,382 @@ void main() {
         _hideApp(tester);
         await _settle(tester);
 
-        expect(native.calls, <String>['clear']);
+        // The view never had anything to show, so there is nothing to forget.
+        expect(native.calls, isEmpty);
 
         _showApp(tester);
         await _settle(tester);
-        expect(native.calls, <String>['clear', 'update']);
+        expect(native.calls, <String>['update']);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('does not start again a copy the app was hidden during', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        addTearDown(() => _showApp(tester));
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+        final ValueNotifier<Color> color = ValueNotifier<Color>(_red);
+        addTearDown(color.dispose);
+
+        await tester.pumpWidget(
+          _screen(
+            SecureRegion(
+              child: ValueListenableBuilder<Color>(
+                valueListenable: color,
+                builder: (BuildContext context, Color value, _) => _box(value),
+              ),
+            ),
+          ),
+        );
+        // The first copy is being made when the child changes, which calls
+        // for another one after it. Then the app is hidden.
+        await tester.pump();
+        color.value = _blue;
+        await tester.pump();
+        _hideApp(tester);
+        await _settle(tester);
+
+        expect(native.calls, isEmpty);
+
+        _showApp(tester);
+        await _settle(tester);
+        expect(native.calls, <String>['update']);
+        expect(native.updates.single.pixelAt(20, 15), _blue);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('copies nothing while the app is hidden', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        addTearDown(() => _showApp(tester));
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+
+        // Built and painted while the app is in the background.
+        _hideApp(tester);
+        await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+        await _forceFrame(tester);
+        await _settle(tester);
+        expect(native.created, hasLength(1));
+        expect(native.calls, isEmpty);
+
+        await tester.pumpWidget(_screen(SecureRegion(child: _box(_blue))));
+        await _forceFrame(tester);
+        await _settle(tester);
+        expect(native.calls, isEmpty);
+
+        _showApp(tester);
+        await _settle(tester);
+        expect(native.calls, <String>['update']);
+        expect(native.updates.single.pixelAt(20, 15), _blue);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('waits for a frame before it copies a shown app', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        addTearDown(() => _showApp(tester));
+        final _FakeNativeViews native = _FakeNativeViews(
+          tester,
+          failUpdates: PlatformException(code: 'invalid_arguments'),
+        );
+        final ObscuredRegionController controller = ObscuredRegionController(
+          obscured: false,
+        );
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          _screen(
+            SecureRegion(
+              child: ObscuredRegion(controller: controller, child: _speck()),
+            ),
+          ),
+        );
+        await _settle(tester);
+        expect(tester.takeException(), isA<PlatformException>());
+        native.failUpdates = null;
+
+        // Hidden and shown again without a frame in between, as on a device.
+        // The value was hidden on the way out, but the child has not been
+        // painted since: neither the failed copy that is due again nor
+        // anything else may copy it as it is.
+        _hideApp(tester);
+        expect(controller.isObscured, isTrue);
+        _showApp(tester);
+        await _settleWithoutFrames(tester);
+        expect(native.updates, isEmpty);
+
+        await _settle(tester);
+        expect(native.updates.single.pixelAt(30, 10), _blurredAway);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('starts over when the app is hidden again before a frame', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        addTearDown(() => _showApp(tester));
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+
+        await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+        await _settle(tester);
+        _hideApp(tester);
+        _showApp(tester);
+        _hideApp(tester);
+        await _settle(tester);
+        expect(native.calls, <String>['update', 'clear']);
+
+        _showApp(tester);
+        await _settle(tester);
+        expect(native.calls, <String>['update', 'clear', 'update']);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('copies again when the app is back from being detached', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        addTearDown(() => _sendLifecycle(tester, AppLifecycleState.resumed));
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+
+        await _sendLifecycle(tester, AppLifecycleState.resumed);
+        await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+        await _settle(tester);
+        expect(native.calls, <String>['update']);
+
+        await _sendLifecycle(tester, AppLifecycleState.detached);
+        await _settle(tester);
+        expect(native.calls, <String>['update', 'clear']);
+
+        // Android brings an app back this way after the user left it with
+        // the back button.
+        await _sendLifecycle(tester, AppLifecycleState.resumed);
+        await _settleWithoutFrames(tester);
+        expect(native.calls, <String>['update', 'clear']);
+        await _settle(tester);
+        expect(native.calls, <String>['update', 'clear', 'update']);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('forgets the child while a page covers it', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        addTearDown(() => _showApp(tester));
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+        final GlobalKey<NavigatorState> navigator = GlobalKey<NavigatorState>();
+        final ObscuredRegionController controller = ObscuredRegionController(
+          obscured: false,
+        );
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          _screen(
+            Navigator(
+              key: navigator,
+              onGenerateRoute: (_) => PageRouteBuilder<void>(
+                pageBuilder: (_, _, _) => Align(
+                  alignment: Alignment.topLeft,
+                  child: SecureRegion(
+                    child: ObscuredRegion(
+                      controller: controller,
+                      child: _speck(),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await _settle(tester);
+        expect(native.updates.single.pixelAt(30, 10), _red);
+
+        // Flutter stops painting what is under the new page, the child
+        // included, so from here on the view could only show the past.
+        navigator.currentState!.push(_coveringPage());
+        await tester.pumpAndSettle();
+        await _settle(tester);
+        expect(native.calls, <String>['update', 'clear']);
+
+        // The value is hidden while nobody can see it...
+        controller.obscure();
+        await tester.pump();
+        await _settle(tester);
+        // ...and the app leaves and comes back, which asks for a copy.
+        _hideApp(tester);
+        await _settle(tester);
+        _showApp(tester);
+        await _settle(tester);
+        expect(native.calls, <String>['update', 'clear']);
+
+        // Back on screen, the view has nothing to show until it is given the
+        // child as it looks now.
+        navigator.currentState!.pop();
+        await tester.pump();
+        expect(native.calls, <String>['update', 'clear']);
+        await tester.pumpAndSettle();
+        await _settle(tester);
+        expect(native.calls, <String>['update', 'clear', 'update']);
+        expect(native.updates.last.pixelAt(30, 10), _blurredAway);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('forgets the child while it is offstage', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+        Widget app({required bool offstage}) => _screen(
+          Offstage(
+            offstage: offstage,
+            child: SecureRegion(child: _box(_red)),
+          ),
+        );
+
+        await tester.pumpWidget(app(offstage: false));
+        await _settle(tester);
+        expect(native.calls, <String>['update']);
+
+        await tester.pumpWidget(app(offstage: true));
+        await _settle(tester);
+        expect(native.calls, <String>['update', 'clear']);
+
+        // Nothing about the child changed, and yet it has to be copied again.
+        await tester.pumpWidget(app(offstage: false));
+        await _settle(tester);
+        expect(native.calls, <String>['update', 'clear', 'update']);
+        expect(native.updates.last.pixelAt(20, 15), _red);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('forgets the child while it is scrolled out of view', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+        final ScrollController scroll = ScrollController();
+        addTearDown(scroll.dispose);
+
+        await tester.pumpWidget(
+          _screen(
+            ListView(
+              controller: scroll,
+              children: <Widget>[
+                Align(
+                  alignment: Alignment.topLeft,
+                  child: SecureRegion(child: _box(_red)),
+                ),
+                const SizedBox(height: 400),
+              ],
+            ),
+          ),
+        );
+        await _settle(tester);
+        expect(native.calls, <String>['update']);
+
+        // Just out of view: the list keeps the region around, but no longer
+        // paints it.
+        scroll.jumpTo(100);
+        await tester.pump();
+        await _settle(tester);
+        expect(find.byType(SecureRegion, skipOffstage: false), findsOneWidget);
+        expect(native.created, hasLength(1));
+        expect(native.calls, <String>['update', 'clear']);
+
+        scroll.jumpTo(0);
+        await tester.pump();
+        await _settle(tester);
+        expect(native.calls, <String>['update', 'clear', 'update']);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('forgets a child that has no size left', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+
+        await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+        await _settle(tester);
+        await tester.pumpWidget(
+          _screen(SecureRegion(child: _box(_red, width: 0))),
+        );
+        await _settle(tester);
+        expect(native.calls, <String>['update', 'clear']);
+
+        await tester.pumpWidget(_screen(SecureRegion(child: _box(_blue))));
+        await _settle(tester);
+        expect(native.calls, <String>['update', 'clear', 'update']);
+        expect(native.updates.last.pixelAt(20, 15), _blue);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('is passed over by the keyboard focus', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        _FakeNativeViews(tester);
+        final FocusNode before = FocusNode(debugLabel: 'before');
+        final FocusNode after = FocusNode(debugLabel: 'after');
+        addTearDown(before.dispose);
+        addTearDown(after.dispose);
+
+        await tester.pumpWidget(
+          _screen(
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Focus(focusNode: before, child: _box(_blue)),
+                SecureRegion(child: _box(_red)),
+                Focus(focusNode: after, child: _box(_blue)),
+              ],
+            ),
+          ),
+        );
+        await _settle(tester);
+
+        // "Next" on the keyboard must go from one field to the other, not to
+        // a native view that shows nothing to type in.
+        before.requestFocus();
+        await tester.pump();
+        expect(before.hasPrimaryFocus, isTrue);
+        before.nextFocus();
+        await tester.pump();
+        expect(after.hasPrimaryFocus, isTrue);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      testWidgets('takes a region inside it as part of its child', (
+        WidgetTester tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final _FakeNativeViews native = _FakeNativeViews(tester);
+
+        await tester.pumpWidget(
+          _screen(
+            SecureRegion(
+              child: Padding(
+                padding: const EdgeInsets.all(10),
+                child: SecureRegion(
+                  backgroundColor: _blue,
+                  child: _box(_red, width: 20, height: 10),
+                ),
+              ),
+            ),
+          ),
+        );
+        await _settle(tester);
+
+        // One native view, showing everything: a view of its own is something
+        // the region around it could not have copied.
+        expect(native.created, hasLength(1));
+        final _Update update = native.updates.single;
+        expect((update.width, update.height), (40, 30));
+        expect(update.pixelAt(5, 5), _transparent);
+        expect(update.pixelAt(20, 15), _red);
+        expect(await _paintedByFlutter(tester, 20, 15), _green);
         debugDefaultTargetPlatformOverride = null;
       });
 

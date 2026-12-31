@@ -343,6 +343,15 @@ final class SecureRegionViewTests: XCTestCase {
         XCTAssertFalse(view.imageLayer.isHidden)
     }
 
+    func testSecureCanvasIsLaidOutLeftToRightInEveryApp() {
+        let view = SecureRegionView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+
+        // The image is placed from the top left corner, so its canvas must
+        // not follow the direction of the app (flutter/flutter#175523).
+        XCTAssertEqual(view.secureField.semanticContentAttribute, .forceLeftToRight)
+        XCTAssertEqual(view.secureField.textAlignment, .left)
+    }
+
     func testUnknownCallsAreNotImplemented() {
         let messenger = RecordingMessenger()
         let platformView = SecureRegionPlatformView(frame: .zero, viewId: 10, messenger: messenger)

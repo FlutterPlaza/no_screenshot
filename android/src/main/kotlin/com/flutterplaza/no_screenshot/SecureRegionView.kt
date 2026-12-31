@@ -19,6 +19,9 @@ import java.nio.ByteBuffer
 
 const val SECURE_REGION_VIEW_TYPE = "com.flutterplaza.no_screenshot/secure_region"
 
+/** Largest width or height accepted for a copy, in pixels. */
+private const val MAXIMUM_DIMENSION = 16_384
+
 /** Creates the native views behind the Dart `SecureRegion` widget. */
 internal class SecureRegionViewFactory(private val messenger: BinaryMessenger) :
     PlatformViewFactory(StandardMessageCodec.INSTANCE) {
@@ -53,6 +56,12 @@ internal class SecureRegionView(
     private var bitmap: Bitmap? = null
 
     init {
+        // Nothing in the view takes input: touches and the keyboard focus
+        // belong to the Flutter widget underneath.
+        surfaceView.isFocusable = false
+        surfaceView.isFocusableInTouchMode = false
+        surfaceView.isClickable = false
+        surfaceView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         // Must be set before the surface is created.
         surfaceView.setSecure(true)
         surfaceView.holder.setFormat(PixelFormat.TRANSLUCENT)
@@ -92,7 +101,11 @@ internal class SecureRegionView(
         val height = call.argument<Int>("height") ?: 0
         val pixels = call.argument<ByteArray>("pixels")
         val byteCount = width.toLong() * height.toLong() * 4L
-        if (width <= 0 || height <= 0 || pixels == null || pixels.size.toLong() < byteCount) {
+        if (width !in 1..MAXIMUM_DIMENSION ||
+            height !in 1..MAXIMUM_DIMENSION ||
+            pixels == null ||
+            pixels.size.toLong() < byteCount
+        ) {
             result.error("invalid_arguments", "update needs width, height and RGBA pixels", null)
             return
         }

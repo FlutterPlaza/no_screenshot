@@ -61,11 +61,14 @@ import 'package:no_screenshot/src/obscuring_scope.dart';
 ///  * On Android the region is an opaque rectangle; see [backgroundColor]. It
 ///    does not fade with the route it is on either.
 ///  * The native copy trails the child by a frame or two, and the region is
-///    empty until the first copy arrives and again each time the app comes
-///    back to the foreground. Use it for content that is static or changes
-///    occasionally, not for animations or video.
+///    empty until the first copy arrives and again each time it comes back
+///    on screen: when the app returns to the foreground, when the route
+///    above it is popped, when its tab is selected, when it scrolls back
+///    into view. Use it for content that is static or changes occasionally,
+///    not for animations or video.
 ///  * The child is clipped to its own bounds, and must not contain platform
-///    views or textures.
+///    views or textures. A [SecureRegion] inside another one is simply part
+///    of it.
 ///  * Overlays the child opens elsewhere (menus, tooltips, text selection
 ///    handles) are ordinary Flutter content and are not protected.
 ///  * iOS apps running on a Mac ("Designed for iPad") are shown normally but
@@ -130,17 +133,32 @@ class _SecureRegionState extends State<SecureRegion> {
   /// The last copy did not reach the native view.
   bool _copyFailed = false;
 
+  /// The native view has no picture to show: it is new, or the last thing it
+  /// was told was to forget the one it had.
+  bool _nativeEmpty = true;
+
+  /// The app is hidden, or is back but has not drawn a frame since. Nothing
+  /// is copied in the meantime; see [_suspend].
+  bool _suspended = false;
+  bool _resumeScheduled = false;
+  AppLifecycleState? _lifecycleState;
+
+  /// Whether the child was among what Flutter drew in the last frame.
+  bool _painted = false;
+  bool _paintedCheckScheduled = false;
+
+  static bool _isShown(AppLifecycleState? state) =>
+      state == null ||
+      state == AppLifecycleState.resumed ||
+      state == AppLifecycleState.inactive;
+
   @override
   void initState() {
     super.initState();
     if (!SecureRegion.isSupported) return;
-    _lifecycle = AppLifecycleListener(
-      onHide: _empty,
-      onShow: _handleShow,
-      onResume: () {
-        if (_copyFailed) _requestCapture();
-      },
-    );
+    _lifecycleState = SchedulerBinding.instance.lifecycleState;
+    _suspended = !_isShown(_lifecycleState);
+    _lifecycle = AppLifecycleListener(onStateChange: _handleLifecycleState);
   }
 
   @override
@@ -164,17 +182,91 @@ class _SecureRegionState extends State<SecureRegion> {
 
   void _handleViewCreated(int id) {
     _channel = MethodChannel('$secureRegionViewType/$id');
+    _nativeEmpty = true;
     _requestCapture();
   }
 
-  /// Flutter draws nothing while the app is hidden, so an `ObscuredRegion`
-  /// that hid the child as the app left the foreground has not been built
-  /// yet. Copying before the next frame would bring the old picture back.
-  void _handleShow() {
-    SchedulerBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _requestCapture();
-    }, debugLabel: 'SecureRegion.show');
+  void _handleLifecycleState(AppLifecycleState state) {
+    final bool wasShown = _isShown(_lifecycleState);
+    _lifecycleState = state;
+    if (!_isShown(state)) {
+      _suspend();
+      return;
+    }
+    if (!wasShown) {
+      // What the child last painted dates from before the app was hidden.
+      _suspend();
+      _resumeAfterFrame();
+    }
+    if (state == AppLifecycleState.resumed && _copyFailed) _requestCapture();
+  }
+
+  /// Empties the native view and stops copying into it.
+  ///
+  /// Flutter draws nothing while the app is hidden. Whatever changes in the
+  /// meantime (an `ObscuredRegion` hiding the child as the app leaves, say)
+  /// only shows in what the child paints once a frame has been drawn again,
+  /// so a copy made before then would bring the old picture back.
+  void _suspend() {
+    if (_suspended) return;
+    _suspended = true;
+    _empty();
+  }
+
+  /// Starts copying again once the app has drawn a frame.
+  void _resumeAfterFrame() {
     SchedulerBinding.instance.ensureVisualUpdate();
+    if (_resumeScheduled) return;
+    _resumeScheduled = true;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      _resumeScheduled = false;
+      // Hidden again before it drew anything: the next time starts over.
+      if (!mounted || !_isShown(_lifecycleState)) return;
+      _suspended = false;
+      _requestCapture();
+    }, debugLabel: 'SecureRegion.show');
+  }
+
+  /// Called whenever the child joins or leaves what Flutter draws.
+  ///
+  /// Repainting what is around the region takes its layer out of the layer
+  /// tree and puts it back within the same frame, so only where the layer is
+  /// once the frame is over counts.
+  void _handleAttachmentChanged() {
+    if (_paintedCheckScheduled) return;
+    _paintedCheckScheduled = true;
+    final SchedulerPhase phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.idle ||
+        phase == SchedulerPhase.postFrameCallbacks) {
+      scheduleMicrotask(_checkPainted);
+    } else {
+      SchedulerBinding.instance.addPostFrameCallback(
+        (_) => _checkPainted(),
+        debugLabel: 'SecureRegion.painted',
+      );
+    }
+  }
+
+  void _checkPainted() {
+    _paintedCheckScheduled = false;
+    if (!mounted) return;
+    final RenderObject? content = _contentKey.currentContext
+        ?.findRenderObject();
+    final bool painted =
+        content is _RenderSecureRegionContent && content.isPainted;
+    if (painted == _painted) return;
+    _painted = painted;
+    if (painted) {
+      // The layer can come back just as it was, without anything else asking
+      // for a copy.
+      _requestCapture();
+    } else {
+      // Under another route, in a tab that is not selected, offstage: nobody
+      // sees the region now, and the child is not repainted until somebody
+      // does. By then it may look different, so the view must not come back
+      // showing what it shows now.
+      _empty();
+    }
   }
 
   /// Empties the native view at once, without waiting for a frame.
@@ -184,7 +276,8 @@ class _SecureRegionState extends State<SecureRegion> {
   void _empty() {
     _generation++;
     final MethodChannel? channel = _channel;
-    if (channel == null) return;
+    if (channel == null || _nativeEmpty) return;
+    _nativeEmpty = true;
     channel
         .invokeMethod<void>('clear', <String, Object?>{
           'background': _fill?.toARGB32(),
@@ -235,7 +328,11 @@ class _SecureRegionState extends State<SecureRegion> {
     _captureScheduled = false;
     final MethodChannel? channel = _channel;
     final double? pixelRatio = _pixelRatio;
-    if (!mounted || channel == null || pixelRatio == null) return;
+    // While suspended the child stays marked as changed, for the copy that is
+    // asked for once the app has drawn a frame again.
+    if (!mounted || _suspended || channel == null || pixelRatio == null) {
+      return;
+    }
     final RenderObject? content = _contentKey.currentContext
         ?.findRenderObject();
     if (content is! _RenderSecureRegionContent) return;
@@ -247,9 +344,16 @@ class _SecureRegionState extends State<SecureRegion> {
     // fill is looked up again for every copy.
     if (_fill != null) _fill = _resolveFill();
     final int? background = _fill?.toARGB32();
+    // Whether the view is still there and has not been emptied since.
+    bool current() => identical(channel, _channel) && generation == _generation;
     try {
       final ui.Image? image = await content.toImage(pixelRatio);
-      if (image == null) return;
+      if (image == null) {
+        // The child is not being drawn, or has no size: whatever the view
+        // shows, it is not what the child looks like now.
+        if (mounted && current()) _empty();
+        return;
+      }
       final int width = image.width;
       final int height = image.height;
       final ByteData? bytes;
@@ -261,7 +365,8 @@ class _SecureRegionState extends State<SecureRegion> {
       if (bytes == null) throw StateError('The copy could not be read back.');
       // The view was replaced, removed or emptied while the copy was being
       // made.
-      if (!identical(channel, _channel) || generation != _generation) return;
+      if (!current()) return;
+      _nativeEmpty = false;
       await channel.invokeMethod<void>('update', <String, Object?>{
         'width': width,
         'height': height,
@@ -341,6 +446,13 @@ class _SecureRegionState extends State<SecureRegion> {
 
     final Widget child = KeyedSubtree(key: _childKey, child: widget.child);
     if (!SecureRegion.isSupported) return background(child);
+    // Inside another region the child is kept out of captures already, and
+    // that region could not copy a native view belonging to this one.
+    if (_SecureRegionMarker.isAbove(context)) {
+      _channel = null;
+      _painted = false;
+      return background(child);
+    }
 
     // An ObscuredRegion around this one hides what Flutter paints. The child
     // is not among that, so it is hidden here instead, in the copy.
@@ -365,11 +477,16 @@ class _SecureRegionState extends State<SecureRegion> {
         fit: StackFit.passthrough,
         children: <Widget>[
           Positioned.fill(
-            child: ExcludeSemantics(
-              child: IgnorePointer(
-                child: _SecureSurface(
-                  fill: fill,
-                  onCreated: _handleViewCreated,
+            // Nothing in the native view takes input, so it must not be a
+            // stop for the keyboard focus on its way from one field to the
+            // next either.
+            child: ExcludeFocus(
+              child: ExcludeSemantics(
+                child: IgnorePointer(
+                  child: _SecureSurface(
+                    fill: fill,
+                    onCreated: _handleViewCreated,
+                  ),
                 ),
               ),
             ),
@@ -377,12 +494,24 @@ class _SecureRegionState extends State<SecureRegion> {
           _SecureRegionContent(
             key: _contentKey,
             onChanged: _requestCapture,
-            child: content,
+            onAttachmentChanged: _handleAttachmentChanged,
+            child: _SecureRegionMarker(child: content),
           ),
         ],
       ),
     );
   }
+}
+
+/// Tells the regions below that they are inside one already.
+class _SecureRegionMarker extends InheritedWidget {
+  const _SecureRegionMarker({required super.child});
+
+  static bool isAbove(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<_SecureRegionMarker>() != null;
+
+  @override
+  bool updateShouldNotify(_SecureRegionMarker oldWidget) => false;
 }
 
 /// The native view that displays the copy of the child.
@@ -443,29 +572,43 @@ class _SecureRegionContent extends SingleChildRenderObjectWidget {
   const _SecureRegionContent({
     super.key,
     required this.onChanged,
+    required this.onAttachmentChanged,
     required Widget super.child,
   });
 
   /// Called during compositing whenever the child's appearance changed.
   final VoidCallback onChanged;
 
+  /// Called, in the middle of a frame as a rule, whenever what the child
+  /// paints joins or leaves what Flutter draws.
+  final VoidCallback onAttachmentChanged;
+
   @override
   RenderObject createRenderObject(BuildContext context) =>
-      _RenderSecureRegionContent(onChanged: onChanged);
+      _RenderSecureRegionContent(
+        onChanged: onChanged,
+        onAttachmentChanged: onAttachmentChanged,
+      );
 
   @override
   void updateRenderObject(
     BuildContext context,
     covariant _RenderSecureRegionContent renderObject,
   ) {
-    renderObject.onChanged = onChanged;
+    renderObject
+      ..onChanged = onChanged
+      ..onAttachmentChanged = onAttachmentChanged;
   }
 }
 
 class _RenderSecureRegionContent extends RenderProxyBox {
-  _RenderSecureRegionContent({required this.onChanged});
+  _RenderSecureRegionContent({
+    required this.onChanged,
+    required this.onAttachmentChanged,
+  });
 
   VoidCallback onChanged;
+  VoidCallback onAttachmentChanged;
 
   final LayerHandle<_SecureContentLayer> _contentLayer =
       LayerHandle<_SecureContentLayer>();
@@ -479,21 +622,38 @@ class _RenderSecureRegionContent extends RenderProxyBox {
   void paint(PaintingContext context, Offset offset) {
     final _SecureContentLayer layer = _contentLayer.layer ??=
         _SecureContentLayer();
-    layer.onChanged = _handleChanged;
+    layer
+      ..onChanged = _handleChanged
+      ..onAttachmentChanged = _handleAttachmentChanged;
     context.pushLayer(layer, super.paint, offset);
   }
 
   void _handleChanged() => onChanged();
 
-  /// Rasterizes the child, or returns null when there is nothing to show yet.
+  void _handleAttachmentChanged() => onAttachmentChanged();
+
+  /// Whether what the child paints is among what Flutter draws.
+  ///
+  /// It is not while the region is offstage, under an opaque route or
+  /// otherwise skipped by an ancestor. The child is not repainted then
+  /// either, so what its layer holds may be out of date.
+  bool get isPainted => _contentLayer.layer?.attached ?? false;
+
+  /// Rasterizes the child, or returns null when there is nothing to show:
+  /// it has not been painted yet, is not being drawn, or has no size.
   Future<ui.Image?> toImage(double pixelRatio) async {
     final _SecureContentLayer? layer = _contentLayer.layer;
-    if (layer == null || !attached || !hasSize || size.isEmpty) return null;
+    if (layer == null || !layer.attached || !hasSize || size.isEmpty) {
+      return null;
+    }
     return layer.toImage(size, pixelRatio);
   }
 
   @override
   void dispose() {
+    _contentLayer.layer
+      ?..onChanged = null
+      ..onAttachmentChanged = null;
     _contentLayer.layer = null;
     super.dispose();
   }
@@ -506,7 +666,20 @@ class _RenderSecureRegionContent extends RenderProxyBox {
 /// To the scene that goes on screen it contributes an empty layer.
 class _SecureContentLayer extends ContainerLayer {
   VoidCallback? onChanged;
+  VoidCallback? onAttachmentChanged;
   bool _capturing = false;
+
+  @override
+  void attach(Object owner) {
+    super.attach(owner);
+    onAttachmentChanged?.call();
+  }
+
+  @override
+  void detach() {
+    super.detach();
+    onAttachmentChanged?.call();
+  }
 
   @override
   void addToScene(ui.SceneBuilder builder) {
