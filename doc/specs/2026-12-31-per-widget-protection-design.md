@@ -4,6 +4,8 @@ Date: 2026-12-31
 Issue: [#164](https://github.com/FlutterPlaza/no_screenshot/issues/164)
 Status: implemented on `feat/secure-region-164`, experimental. Checked on an iPhone. On an Android phone (a Galaxy Note 9) a crash was found, traced to Flutter's engine and avoided; what the screen and the captures of that phone show is still to be looked at (see [Open items](#open-items))
 
+The README was shortened before the release. Its section on these widgets moved, as it was, to the guide (`doc/guide.md`, *Per-Widget Protection*), and the README keeps a short version with a link. Where this document says that something is in the README, it is in the guide.
+
 ## Goals
 
 1. Keep **one widget** out of screenshots and screen recordings while the rest of the screen stays capturable (issue #164).
