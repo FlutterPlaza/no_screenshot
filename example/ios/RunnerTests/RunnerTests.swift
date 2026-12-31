@@ -41,15 +41,18 @@ final class HostWindowTests: XCTestCase {
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
     }
 
-    // An early request is saved, but Dart sees protection as active only once the host attaches.
-    func testPendingClaimPublishesOnlyAfterAttachment() throws {
+    // An early request is saved and reported as requested; the secure layer engages once the host attaches.
+    func testPendingClaimEngagesAfterAttachment() throws {
         XCTAssertEqual(call("screenshotOff"), false)
-        XCTAssertEqual(try reportedProtection(), false)
+        XCTAssertEqual(try reportedProtection(), true)
         XCTAssertTrue(UserDefaults.standard.bool(forKey: "independentPrevention"))
-        host = makeWindow()
+        let window = makeWindow()
+        host = window
         runLoopTurn()
+        XCTAssertFalse(window.layer.superlayer === root)
         XCTAssertEqual(try reportedProtection(), true)
         call("screenshotOn")
+        XCTAssertTrue(window.layer.superlayer === root)
         XCTAssertEqual(try reportedProtection(), false)
     }
 
@@ -130,7 +133,7 @@ final class HostWindowTests: XCTestCase {
         call("overlayOff")
     }
 
-    // While an app-switcher overlay replaces the secure layer, the stream keeps reporting protection as on.
+    // The reported state follows the request, so an app-switcher overlay replacing the secure layer does not flip it.
     func testOverlayKeepsReportingProtectionWhileInactive() throws {
         host = makeWindow()
         call("screenshotWithColor")

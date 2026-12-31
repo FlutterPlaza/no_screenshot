@@ -35,14 +35,6 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         screenImage == nil && blurOverlayView == nil && colorOverlayView == nil
     }
 
-    // While the app is inactive an overlay mode swaps the secure layer for
-    // its overlay view. The content is still covered, so the stream keeps
-    // reporting protection as on instead of flipping off and on again at
-    // every app switch.
-    private var overlayCoversWindow: Bool {
-        protectionRequested && !overlayAbsent
-    }
-
     private var eventSink: FlutterEventSink? = nil
     private var isEventPollRunning: Bool = false
     private var eventPollGeneration: Int = 0
@@ -713,7 +705,11 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
 
     private func updateSharedPreferencesState(_ screenshotData: String, timestamp: Int64 = 0, sourceApp: String = "") {
         let map: [String: Any] = [
-            "is_screenshot_on": protectionEngaged || overlayCoversWindow,
+            // The requested state, as on every other platform. Whether the
+            // secure layer is engaged right now is what screenshotOff()
+            // returns; a pending request is retried once the host window
+            // is available.
+            "is_screenshot_on": protectionRequested,
             "screenshot_path": screenshotData,
             "was_screenshot_taken": !screenshotData.isEmpty,
             "is_screen_recording": isScreenRecording,
