@@ -670,7 +670,7 @@ void main() {
           ('blur', const ObscuringMethod.blur()),
           ('dots', const ObscuringMethod.dots(color: _blue)),
         ]) {
-      testWidgets('$name: keeps a hero in the hidden child from flying', (
+      testWidgets('$name: keeps a hero in the child from flying', (
         WidgetTester tester,
       ) async {
         final GlobalKey<NavigatorState> navigator = GlobalKey<NavigatorState>();
@@ -714,8 +714,77 @@ void main() {
         await tester.pumpAndSettle();
         expect(await _redPixels(tester), isEmpty);
 
-        // Revealed, it flies like any other: half way through, the speck is
-        // on neither page.
+        // Nor does it fly while the child is revealed: it could be hidden on
+        // its way, and nothing would hide what is flying. Half way through,
+        // the speck is on both pages and nowhere in between.
+        navigator.currentState!.pop();
+        await tester.pumpAndSettle();
+        controller.reveal();
+        await tester.pump();
+        expect(await _redPixels(tester), hasLength(4));
+        await openSecondPage();
+        final List<(int, int)> shown = await _redPixels(tester);
+        expect(shown, hasLength(8));
+        for (final (int x, int y) in shown) {
+          expect(
+            (x < 40 && y < 20) || (x > 160 && y > 180),
+            isTrue,
+            reason: 'red at $x, $y',
+          );
+        }
+        controller.obscure();
+        await tester.pump();
+        expect(await _redPixels(tester), isEmpty);
+        await tester.pumpAndSettle();
+      });
+
+      testWidgets('$name: hides a region that flies in a hero', (
+        WidgetTester tester,
+      ) async {
+        final GlobalKey<NavigatorState> navigator = GlobalKey<NavigatorState>();
+        final HeroController heroes = HeroController();
+        addTearDown(heroes.dispose);
+        final ObscuredRegionController controller = ObscuredRegionController();
+        addTearDown(controller.dispose);
+        Route<void> page(Alignment alignment) => PageRouteBuilder<void>(
+          transitionDuration: const Duration(milliseconds: 300),
+          pageBuilder: (_, _, _) => Align(
+            alignment: alignment,
+            child: Hero(
+              tag: 'secret',
+              child: ObscuredRegion(
+                controller: controller,
+                method: method,
+                toggleOnTap: false,
+                child: _speck(),
+              ),
+            ),
+          ),
+        );
+        Future<void> openSecondPage() async {
+          navigator.currentState!.push(page(Alignment.bottomRight));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 150));
+        }
+
+        await tester.pumpWidget(
+          _screen(
+            Navigator(
+              key: navigator,
+              observers: <NavigatorObserver>[heroes],
+              onGenerateRoute: (_) => page(Alignment.topLeft),
+            ),
+          ),
+        );
+
+        // What flies is a region of its own, hidden like the two it flies
+        // between.
+        await openSecondPage();
+        expect(await _redPixels(tester), isEmpty);
+        await tester.pumpAndSettle();
+        expect(await _redPixels(tester), isEmpty);
+
+        // Revealed, the speck is on its way, on neither page.
         navigator.currentState!.pop();
         await tester.pumpAndSettle();
         controller.reveal();
@@ -728,7 +797,15 @@ void main() {
           expect(x, inExclusiveRange(40, 160));
           expect(y, inExclusiveRange(20, 180));
         }
+
+        // Hidden on its way, it is hidden there too, at once.
+        controller.obscure();
+        for (int frame = 0; frame < 12; frame++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          expect(await _redPixels(tester), isEmpty, reason: 'frame $frame');
+        }
         await tester.pumpAndSettle();
+        expect(await _redPixels(tester), isEmpty);
       });
     }
 

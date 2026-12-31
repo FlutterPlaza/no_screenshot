@@ -345,9 +345,13 @@ class _BuilderObscuringMethod extends ObscuringMethod {
 ///
 /// Nor does a method reach what the child has painted elsewhere: an `Ink`
 /// decoration, which the `Material` above paints (put a `Material` inside the
-/// region), or a menu or a tooltip the child opened before it was hidden. A
-/// `Hero` in the child does not fly while the child is hidden, as its flight
-/// would be painted above the page.
+/// region), or a menu or a tooltip the child opened before it was hidden.
+///
+/// A `Hero` in the child does not fly: its flight is painted above the page,
+/// outside the region, where a value that is hidden on the way would stay
+/// readable until it lands. Put the `Hero` around the region instead. What
+/// flies is then a region of its own, and a [controller] hides and reveals
+/// it with the others.
 ///
 /// An [ObscuredRegion] only protects against onlookers: a blurred child is
 /// still painted, and a revealed one is ordinary screen content. To also keep
@@ -463,9 +467,10 @@ class _ObscuredRegionState extends State<ObscuredRegion> {
     // while the child is revealed, so that a field that has the focus loses
     // it at the moment the child is hidden.
     result = ExcludeFocus(excluding: obscured, child: result);
-    // A hero flies above the page, where nothing hides it. While the child
-    // is hidden, a hero in it stays where it is instead.
-    result = HeroMode(enabled: !obscured, child: result);
+    // A hero flies above the page, outside the region, where nothing hides
+    // it: not a hero from a hidden child, and not one whose child is hidden
+    // while it is on its way. A hero in the child stays where it is instead.
+    result = HeroMode(enabled: false, child: result);
     result = ObscuringScope(method: method, child: result);
     if (widget.toggleOnTap) {
       result = GestureDetector(
