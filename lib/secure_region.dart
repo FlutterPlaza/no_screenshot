@@ -234,8 +234,17 @@ class _SecureRegionState extends State<SecureRegion> {
     final bool composited = call.arguments == true;
     if (composited == _composited) return;
     _composited = composited;
-    // The copy that was held back, if the child still needs one.
-    if (composited && _contentDirty) _scheduleCapture();
+    if (composited) {
+      // The copy that was held back, if the child still needs one.
+      if (_contentDirty) _scheduleCapture();
+    } else if (_painted) {
+      // The view only says that it is drawn again when Flutter draws a frame
+      // with it, and nothing else may be asking for one: a change of size
+      // can be noticed after the frame it caused. The region would then
+      // wait, empty if its child has changed, for as long as the page stands
+      // still.
+      SchedulerBinding.instance.ensureVisualUpdate();
+    }
   }
 
   void _handleLifecycleState(AppLifecycleState state) {

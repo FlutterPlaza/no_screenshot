@@ -2597,6 +2597,63 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     });
 
+    testWidgets('asks for a frame when the view says it is no longer drawn', (
+      WidgetTester tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final _FakeNativeViews native = _FakeNativeViews(
+        tester,
+        reportsCompositing: false,
+      );
+
+      await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+      await _settle(tester);
+      final int viewId = native.created.single['id']! as int;
+      await native.setComposited(viewId, true);
+      // Drawn: there is nothing to wait for.
+      expect(tester.binding.hasScheduledFrame, isFalse);
+      await _settle(tester);
+      expect(tester.binding.hasScheduledFrame, isFalse);
+
+      // The page stands still, and only a frame with the view in it makes
+      // the view say that it is drawn again.
+      await native.setComposited(viewId, false);
+      expect(tester.binding.hasScheduledFrame, isTrue);
+      await _settle(tester);
+      expect(native.calls, <String>['update']);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('asks for no frame for a view whose child is not drawn', (
+      WidgetTester tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final _FakeNativeViews native = _FakeNativeViews(
+        tester,
+        reportsCompositing: false,
+      );
+      Widget app({required bool offstage}) => _screen(
+        Offstage(
+          offstage: offstage,
+          child: SecureRegion(child: _box(_red)),
+        ),
+      );
+
+      await tester.pumpWidget(app(offstage: false));
+      await _settle(tester);
+      final int viewId = native.created.single['id']! as int;
+      await native.setComposited(viewId, true);
+      await _settle(tester);
+
+      // A frame that leaves the view out: no later one brings it back.
+      await tester.pumpWidget(app(offstage: true));
+      await _settle(tester);
+      expect(tester.binding.hasScheduledFrame, isFalse);
+      await native.setComposited(viewId, false);
+      expect(tester.binding.hasScheduledFrame, isFalse);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
     testWidgets('drops a copy it was about to make when the view is hidden '
         'again at once', (WidgetTester tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.android;

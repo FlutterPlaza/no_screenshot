@@ -10,6 +10,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -49,7 +50,10 @@ internal class SecureRegionViewFactory(private val messenger: BinaryMessenger) :
  * always filled with [background] first.
  *
  * The view also tells Dart when Flutter starts and stops drawing it. Dart
- * makes no copy in between: see `_composited` in `secure_region.dart`.
+ * makes no copy in between: see `_composited` in `secure_region.dart`. What
+ * Dart is told has to err on one side only. "Drawn" while Flutter has stopped
+ * drawing the view can stop the app; "not drawn" while it is drawn costs a
+ * frame or two with an empty region.
  */
 internal class SecureRegionView(
     context: Context,
@@ -66,6 +70,19 @@ internal class SecureRegionView(
     private var composited = false
     private var disposed = false
 
+    /** The view Flutter draws its frames into, and the size it last had. */
+    private var flutterView: View? = null
+    private var flutterViewWidth = 0
+    private var flutterViewHeight = 0
+
+    private val onFlutterViewLayout = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        checkFlutterViewSize()
+    }
+    private val onPreDraw = ViewTreeObserver.OnPreDrawListener {
+        checkFlutterViewSize()
+        true
+    }
+
     /**
      * The surface, listening for what Flutter does with it.
      *
@@ -76,12 +93,22 @@ internal class SecureRegionView(
     private inner class SecureSurface(context: Context) : SurfaceView(context) {
         override fun setLayoutParams(params: ViewGroup.LayoutParams?) {
             super.setLayoutParams(params)
-            setComposited(true)
+            placed()
         }
 
         override fun bringToFront() {
             super.bringToFront()
-            setComposited(true)
+            placed()
+        }
+
+        /**
+         * Flutter placed the view for the frame it is drawing.
+         *
+         * A view outside a window is not told when it is hidden, so it could
+         * not take this back for a frame that leaves it out.
+         */
+        private fun placed() {
+            if (isAttachedToWindow) setComposited(true)
         }
 
         override fun onVisibilityChanged(changedView: View, visibility: Int) {
@@ -94,7 +121,14 @@ internal class SecureRegionView(
             if (visibility != View.VISIBLE) setComposited(false)
         }
 
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            viewTreeObserver.addOnPreDrawListener(onPreDraw)
+        }
+
         override fun onDetachedFromWindow() {
+            // While the view still knows the window it is leaving.
+            viewTreeObserver.removeOnPreDrawListener(onPreDraw)
             super.onDetachedFromWindow()
             setComposited(false)
         }
@@ -104,6 +138,45 @@ internal class SecureRegionView(
         if (disposed || composited == value) return
         composited = value
         channel.invokeMethod("composited", value)
+    }
+
+    /**
+     * Counts a change of size of the Flutter view as Flutter no longer
+     * drawing this view, until the next frame places it again.
+     *
+     * Flutter throws away a frame that was built for a size its view has
+     * since lost. Nothing is placed or hidden for such a frame, but it counts
+     * like one without this view toward the frames after which Flutter draws
+     * on its own thread again. A window that keeps changing size while frames
+     * are slow (the edge of a freeform window or a split screen being
+     * dragged) can undo the hand-over that way without a frame leaving the
+     * view out.
+     *
+     * Looked at when the Flutter view is laid out, which is how a window
+     * changes its size, and before every draw of the window this view is in,
+     * for a size that was set in some other way (an animation of the view's
+     * bounds does not lay it out).
+     */
+    private fun checkFlutterViewSize() {
+        val view = flutterView ?: return
+        if (view.width == flutterViewWidth && view.height == flutterViewHeight) return
+        flutterViewWidth = view.width
+        flutterViewHeight = view.height
+        setComposited(false)
+    }
+
+    override fun onFlutterViewAttached(flutterView: View) {
+        this.flutterView?.removeOnLayoutChangeListener(onFlutterViewLayout)
+        this.flutterView = flutterView
+        flutterViewWidth = flutterView.width
+        flutterViewHeight = flutterView.height
+        flutterView.addOnLayoutChangeListener(onFlutterViewLayout)
+    }
+
+    override fun onFlutterViewDetached() {
+        flutterView?.removeOnLayoutChangeListener(onFlutterViewLayout)
+        flutterView = null
+        setComposited(false)
     }
 
     init {
@@ -124,6 +197,11 @@ internal class SecureRegionView(
 
     override fun dispose() {
         disposed = true
+        flutterView?.removeOnLayoutChangeListener(onFlutterViewLayout)
+        flutterView = null
+        if (surfaceView.isAttachedToWindow) {
+            surfaceView.viewTreeObserver.removeOnPreDrawListener(onPreDraw)
+        }
         channel.setMethodCallHandler(null)
         surfaceView.holder.removeCallback(this)
         bitmap?.recycle()
