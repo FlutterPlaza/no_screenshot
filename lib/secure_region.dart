@@ -64,8 +64,10 @@ import 'package:no_screenshot/src/obscuring_scope.dart';
 ///    empty until the first copy arrives and again each time it comes back
 ///    on screen: when the app returns to the foreground, when the route
 ///    above it is popped, when its tab is selected, when it scrolls back
-///    into view. Use it for content that is static or changes occasionally,
-///    not for animations or video.
+///    into view. On Android no copy is made before Flutter has drawn the
+///    native view itself, which is a frame or two later still. Use it for
+///    content that is static or changes occasionally, not for animations or
+///    video.
 ///  * The child is clipped to its own bounds, and must not contain platform
 ///    views, textures, or an `Overlay` or `Navigator` of its own. A
 ///    [SecureRegion] inside another one is simply part of it. A copy cannot
@@ -164,6 +166,22 @@ class _SecureRegionState extends State<SecureRegion> {
   bool _painted = false;
   bool _paintedCheckScheduled = false;
 
+  /// Android only: the native view has said that Flutter is drawing it.
+  ///
+  /// Flutter draws a frame that holds a Hybrid Composition view on the
+  /// platform thread. For the first such frame the raster thread hands all
+  /// its work over, and a copy that is still waiting to be rasterized can be
+  /// picked up on the platform thread before the raster thread has let go of
+  /// the OpenGL context. The engine then draws without a context and stops
+  /// the app. So no copy is started before the view has been drawn: from
+  /// then on a copy is rasterized at once, where the frames are, and none is
+  /// left waiting when the threads change places.
+  bool _composited = false;
+
+  /// Whether copies wait for the native view to say it is being drawn.
+  static bool get _waitsForCompositing =>
+      defaultTargetPlatform == TargetPlatform.android;
+
   static bool _isShown(AppLifecycleState? state) =>
       state == null ||
       state == AppLifecycleState.resumed ||
@@ -193,14 +211,30 @@ class _SecureRegionState extends State<SecureRegion> {
   @override
   void dispose() {
     _lifecycle?.dispose();
+    _channel?.setMethodCallHandler(null);
     _channel = null;
     super.dispose();
   }
 
   void _handleViewCreated(int id) {
-    _channel = MethodChannel('$secureRegionViewType/$id');
+    // A view that was replaced says nothing about the one in its place.
+    _channel?.setMethodCallHandler(null);
+    final MethodChannel channel = MethodChannel('$secureRegionViewType/$id');
+    _channel = channel;
     _nativeEmpty = true;
+    _composited = false;
+    if (_waitsForCompositing) channel.setMethodCallHandler(_handleViewCall);
     _requestCapture();
+  }
+
+  /// What the native view tells this widget; see [_composited].
+  Future<void> _handleViewCall(MethodCall call) async {
+    if (call.method != 'composited') throw MissingPluginException();
+    final bool composited = call.arguments == true;
+    if (composited == _composited) return;
+    _composited = composited;
+    // The copy that was held back, if the child still needs one.
+    if (composited && _contentDirty) _scheduleCapture();
   }
 
   void _handleLifecycleState(AppLifecycleState state) {
@@ -337,6 +371,10 @@ class _SecureRegionState extends State<SecureRegion> {
   /// widget or render trees.
   void _requestCapture() {
     _contentDirty = true;
+    _scheduleCapture();
+  }
+
+  void _scheduleCapture() {
     if (_captureScheduled || _captureRunning || _channel == null) return;
     _captureScheduled = true;
     final SchedulerPhase phase = SchedulerBinding.instance.schedulerPhase;
@@ -358,6 +396,13 @@ class _SecureRegionState extends State<SecureRegion> {
     // While suspended the child stays marked as changed, for the copy that is
     // asked for once the app has drawn a frame again.
     if (!mounted || _suspended || channel == null || pixelRatio == null) {
+      return;
+    }
+    if (_waitsForCompositing && !_composited) {
+      // The child stays marked as changed here too, for when the view says
+      // it is drawn. Until then the view must not come back with a picture
+      // that is out of date.
+      _empty();
       return;
     }
     final RenderObject? content = _contentKey.currentContext

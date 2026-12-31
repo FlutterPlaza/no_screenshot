@@ -9,6 +9,7 @@ import android.util.Log
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewGroup
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -46,6 +47,9 @@ internal class SecureRegionViewFactory(private val messenger: BinaryMessenger) :
  * What would show through a transparent surface is not that, but whatever lies
  * behind the window (typically a stale Flutter frame), so the surface is
  * always filled with [background] first.
+ *
+ * The view also tells Dart when Flutter starts and stops drawing it. Dart
+ * makes no copy in between: see `_composited` in `secure_region.dart`.
  */
 internal class SecureRegionView(
     context: Context,
@@ -54,9 +58,53 @@ internal class SecureRegionView(
     private var background: Int,
 ) : PlatformView, MethodChannel.MethodCallHandler, SurfaceHolder.Callback {
 
-    private val surfaceView = SurfaceView(context)
     private val channel = MethodChannel(messenger, "$SECURE_REGION_VIEW_TYPE/$viewId")
+    private val surfaceView: SurfaceView = SecureSurface(context)
     private var bitmap: Bitmap? = null
+
+    /** What Dart was last told about Flutter drawing this view. */
+    private var composited = false
+    private var disposed = false
+
+    /**
+     * The surface, listening for what Flutter does with it.
+     *
+     * Flutter places every Hybrid Composition view again for each frame it
+     * draws with the view in it, from the thread it draws that frame on, and
+     * hides the views that a frame leaves out.
+     */
+    private inner class SecureSurface(context: Context) : SurfaceView(context) {
+        override fun setLayoutParams(params: ViewGroup.LayoutParams?) {
+            super.setLayoutParams(params)
+            setComposited(true)
+        }
+
+        override fun bringToFront() {
+            super.bringToFront()
+            setComposited(true)
+        }
+
+        override fun onVisibilityChanged(changedView: View, visibility: Int) {
+            super.onVisibilityChanged(changedView, visibility)
+            if (visibility != View.VISIBLE) setComposited(false)
+        }
+
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            super.onWindowVisibilityChanged(visibility)
+            if (visibility != View.VISIBLE) setComposited(false)
+        }
+
+        override fun onDetachedFromWindow() {
+            super.onDetachedFromWindow()
+            setComposited(false)
+        }
+    }
+
+    private fun setComposited(value: Boolean) {
+        if (disposed || composited == value) return
+        composited = value
+        channel.invokeMethod("composited", value)
+    }
 
     init {
         // Nothing in the view takes input: touches and the keyboard focus
@@ -75,6 +123,7 @@ internal class SecureRegionView(
     override fun getView(): View = surfaceView
 
     override fun dispose() {
+        disposed = true
         channel.setMethodCallHandler(null)
         surfaceView.holder.removeCallback(this)
         bitmap?.recycle()

@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -46,12 +49,19 @@ Color _rgba(Uint8List bytes, int i) =>
 /// Stands in for the native side: records platform view creation and what
 /// each view is asked to show.
 class _FakeNativeViews {
-  _FakeNativeViews(this.tester, {this.answerCalls = true, this.failUpdates}) {
+  _FakeNativeViews(
+    this.tester, {
+    this.answerCalls = true,
+    this.failUpdates,
+    this.reportsCompositing = true,
+  }) {
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
       SystemChannels.platform_views,
       _handlePlatformViews,
     );
+    _watchFrames();
     addTearDown(() {
+      _disposed = true;
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
         SystemChannels.platform_views,
         null,
@@ -70,6 +80,15 @@ class _FakeNativeViews {
   /// When false, views are created but nothing listens on their channel, as
   /// when a view is disposed while a copy is on its way.
   final bool answerCalls;
+
+  /// Whether every view says by itself when Flutter starts and stops drawing
+  /// it, as the Android view does: after each frame, going by whether the
+  /// frame holds the view. Set to false to say so with [setComposited].
+  bool reportsCompositing;
+  bool _disposed = false;
+
+  /// What each view last told Dart about being drawn.
+  final Map<int, bool> _composited = <int, bool>{};
 
   /// What `update` calls fail with, while not null.
   PlatformException? failUpdates;
@@ -105,9 +124,70 @@ class _FakeNativeViews {
       final Map<Object?, Object?> arguments =
           call.arguments as Map<Object?, Object?>;
       created.add(arguments);
+      _composited[arguments['id']! as int] = false;
       if (answerCalls) _listen(arguments['id']! as int);
     }
     return null;
+  }
+
+  void _watchFrames() {
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      if (_disposed) return;
+      if (reportsCompositing) _reportCompositing();
+      _watchFrames();
+    });
+  }
+
+  /// Tells Dart which views the frame that was just drawn holds, where that
+  /// is news.
+  void _reportCompositing() {
+    final Set<int> drawn = <int>{};
+    void visit(Layer? layer) {
+      if (layer is PlatformViewLayer) drawn.add(layer.viewId);
+      if (layer is ContainerLayer) {
+        for (
+          Layer? child = layer.firstChild;
+          child != null;
+          child = child.nextSibling
+        ) {
+          visit(child);
+        }
+      }
+    }
+
+    for (final RenderView view in tester.binding.renderViews) {
+      visit(view.debugLayer);
+    }
+    for (final int viewId in _composited.keys.toList()) {
+      final bool now = drawn.contains(viewId);
+      if (_composited[viewId] != now) setComposited(viewId, now);
+    }
+  }
+
+  /// Has the view say that Flutter is drawing it, or has stopped.
+  ///
+  /// Only the Android view says so. Returns whether anything was listening.
+  Future<bool> setComposited(int viewId, bool value) async {
+    if (defaultTargetPlatform != TargetPlatform.android) return false;
+    final ByteData? reply = await sendFromView(viewId, 'composited', value);
+    // Nothing listens until the widget has heard that its view exists: the
+    // view is asked again after the next frame.
+    if (reply != null) _composited[viewId] = value;
+    return reply != null;
+  }
+
+  /// Sends a call from a view to its widget. Returns the reply, which is null
+  /// when nothing was listening or the call was not understood.
+  Future<ByteData?> sendFromView(int viewId, String method, Object? arguments) {
+    final Completer<ByteData?> reply = Completer<ByteData?>();
+    tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      '$secureRegionViewType/$viewId',
+      const StandardMethodCodec().encodeMethodCall(
+        MethodCall(method, arguments),
+      ),
+      reply.complete,
+    );
+    return reply.future;
   }
 
   void _listen(int viewId) {
@@ -2086,6 +2166,343 @@ void main() {
     await _settle(tester);
 
     expect(native.created.single['hybrid'], isTrue);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  // Flutter's engine stops the app when a copy is waiting to be rasterized
+  // while the raster thread hands its work to the platform thread, which it
+  // does for the first frame that holds a Hybrid Composition view.
+  group('on Android, before Flutter draws the native view', () {
+    testWidgets('makes no copy', (WidgetTester tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final _FakeNativeViews native = _FakeNativeViews(
+        tester,
+        reportsCompositing: false,
+      );
+
+      await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+      await _settle(tester);
+      expect(native.created, hasLength(1));
+      expect(native.calls, isEmpty);
+      expect(await _redPaintedByFlutter(tester), 0);
+
+      final int viewId = native.created.single['id']! as int;
+      expect(await native.setComposited(viewId, true), isTrue);
+      await _settle(tester);
+      expect(native.calls, <String>['update']);
+      expect(native.updates.single.pixelAt(20, 15), _red);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('copies the child as it is once the view is drawn', (
+      WidgetTester tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final _FakeNativeViews native = _FakeNativeViews(
+        tester,
+        reportsCompositing: false,
+      );
+
+      await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+      await _settle(tester);
+      await tester.pumpWidget(_screen(SecureRegion(child: _box(_blue))));
+      await _settle(tester);
+      expect(native.calls, isEmpty);
+
+      await native.setComposited(native.created.single['id']! as int, true);
+      await _settle(tester);
+      expect(native.calls, <String>['update']);
+      expect(native.updates.single.pixelAt(20, 15), _blue);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('makes no copy of a change either, and drops the old picture', (
+      WidgetTester tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final _FakeNativeViews native = _FakeNativeViews(
+        tester,
+        reportsCompositing: false,
+      );
+
+      await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+      await _settle(tester);
+      final int viewId = native.created.single['id']! as int;
+      await native.setComposited(viewId, true);
+      await _settle(tester);
+      expect(native.calls, <String>['update']);
+
+      // Flutter stops drawing the view. It keeps its picture for as long as
+      // that still shows the child.
+      await native.setComposited(viewId, false);
+      await _settle(tester);
+      expect(native.calls, <String>['update']);
+
+      // The view would come back with the red box otherwise.
+      await tester.pumpWidget(_screen(SecureRegion(child: _box(_blue))));
+      await _settle(tester);
+      expect(native.calls, <String>['update', 'clear']);
+
+      await native.setComposited(viewId, true);
+      await _settle(tester);
+      expect(native.calls, <String>['update', 'clear', 'update']);
+      expect(native.updates.last.pixelAt(20, 15), _blue);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('keeps the picture of a child that did not change', (
+      WidgetTester tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final _FakeNativeViews native = _FakeNativeViews(
+        tester,
+        reportsCompositing: false,
+      );
+
+      await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+      await _settle(tester);
+      final int viewId = native.created.single['id']! as int;
+      await native.setComposited(viewId, true);
+      await _settle(tester);
+
+      await native.setComposited(viewId, false);
+      await _settle(tester);
+      await native.setComposited(viewId, true);
+      await _settle(tester);
+      // Told twice over that it is drawn, too.
+      await native.sendFromView(viewId, 'composited', true);
+      await _settle(tester);
+      expect(native.calls, <String>['update']);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('drops a copy it was about to make when the view is hidden '
+        'again at once', (WidgetTester tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final _FakeNativeViews native = _FakeNativeViews(
+        tester,
+        reportsCompositing: false,
+      );
+
+      await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+      await _settle(tester);
+      final int viewId = native.created.single['id']! as int;
+
+      // The first frame that holds a view is drawn twice over, and the view
+      // is hidden in between. Both arrive before the widget gets to copy.
+      final Future<bool> drawn = native.setComposited(viewId, true);
+      final Future<bool> hidden = native.setComposited(viewId, false);
+      await drawn;
+      await hidden;
+      await _settle(tester);
+      expect(native.calls, isEmpty);
+
+      await native.setComposited(viewId, true);
+      await _settle(tester);
+      expect(native.calls, <String>['update']);
+      expect(native.updates.single.pixelAt(20, 15), _red);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('lets a copy that is under way finish', (
+      WidgetTester tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final _FakeNativeViews native = _FakeNativeViews(
+        tester,
+        reportsCompositing: false,
+      );
+
+      await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+      await _settle(tester);
+      final int viewId = native.created.single['id']! as int;
+
+      // The copy starts as soon as the view has said it is drawn, and the
+      // view is hidden while the copy is being rasterized.
+      await native.setComposited(viewId, true);
+      await native.setComposited(viewId, false);
+      await _settle(tester);
+      expect(native.calls, <String>['update']);
+      expect(native.updates.single.pixelAt(20, 15), _red);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('waits for a view that replaces the first', (
+      WidgetTester tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final _FakeNativeViews native = _FakeNativeViews(
+        tester,
+        reportsCompositing: false,
+      );
+
+      await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+      await _settle(tester);
+      final int first = native.created.single['id']! as int;
+      await native.setComposited(first, true);
+      await _settle(tester);
+      expect(native.updates.single.viewId, first);
+
+      // The native view is made anew, as in 'copies the child into a view
+      // that replaces the first'.
+      await tester.pumpWidget(
+        _screen(SecureRegion(backgroundColor: _blue, child: _box(_red))),
+      );
+      await _settle(tester);
+      expect(native.created, hasLength(2));
+      final int second = native.created.last['id']! as int;
+      expect(native.updates, hasLength(1));
+
+      // What the view that is gone says does not count for the new one.
+      expect(await native.setComposited(first, true), isFalse);
+      await _settle(tester);
+      expect(native.updates, hasLength(1));
+
+      await native.setComposited(second, true);
+      await _settle(tester);
+      expect(native.updates, hasLength(2));
+      expect(native.updates.last.viewId, second);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('waits again after the app was hidden', (
+      WidgetTester tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => _showApp(tester));
+      final _FakeNativeViews native = _FakeNativeViews(
+        tester,
+        reportsCompositing: false,
+      );
+
+      await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+      await _settle(tester);
+      final int viewId = native.created.single['id']! as int;
+      await native.setComposited(viewId, true);
+      await _settle(tester);
+      expect(native.calls, <String>['update']);
+
+      // Android takes the window away, and with it the view.
+      _hideApp(tester);
+      await native.setComposited(viewId, false);
+      await _settle(tester);
+      expect(native.calls, <String>['update', 'clear']);
+
+      // Back in front, the first frame is drawn on the raster thread again.
+      _showApp(tester);
+      await _settle(tester);
+      expect(native.calls, <String>['update', 'clear']);
+
+      await native.setComposited(viewId, true);
+      await _settle(tester);
+      expect(native.calls, <String>['update', 'clear', 'update']);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('stops listening to its view once removed', (
+      WidgetTester tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final _FakeNativeViews native = _FakeNativeViews(
+        tester,
+        reportsCompositing: false,
+      );
+
+      await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+      await _settle(tester);
+      final int viewId = native.created.single['id']! as int;
+      await tester.pumpWidget(_screen(_box(_blue)));
+      await _settle(tester);
+
+      expect(await native.setComposited(viewId, true), isFalse);
+      await _settle(tester);
+      expect(native.calls, isEmpty);
+      expect(tester.takeException(), isNull);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('does not answer calls it does not know', (
+      WidgetTester tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final _FakeNativeViews native = _FakeNativeViews(
+        tester,
+        reportsCompositing: false,
+      );
+
+      await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+      await _settle(tester);
+      final int viewId = native.created.single['id']! as int;
+
+      expect(await native.sendFromView(viewId, 'drawn', true), isNull);
+      await _settle(tester);
+      expect(native.calls, isEmpty);
+      // Anything but true means the view is not drawn.
+      expect(await native.sendFromView(viewId, 'composited', 1), isNotNull);
+      await _settle(tester);
+      expect(native.calls, isEmpty);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('follows the frames when the view reports by itself', (
+      WidgetTester tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final _FakeNativeViews native = _FakeNativeViews(tester);
+      final GlobalKey<NavigatorState> navigator = GlobalKey<NavigatorState>();
+
+      await tester.pumpWidget(
+        _screen(
+          Navigator(
+            key: navigator,
+            onGenerateRoute: (_) => PageRouteBuilder<void>(
+              pageBuilder: (_, _, _) => Align(
+                alignment: Alignment.topLeft,
+                child: SecureRegion(child: _box(_red)),
+              ),
+            ),
+          ),
+        ),
+      );
+      await _settle(tester);
+      expect(native.calls, <String>['update']);
+
+      // Under a page that covers it, the view is no longer part of the
+      // frames, and says so.
+      navigator.currentState!.push(_coveringPage());
+      await tester.pumpAndSettle();
+      await _settle(tester);
+      expect(native.calls, <String>['update', 'clear']);
+
+      navigator.currentState!.pop();
+      await tester.pumpAndSettle();
+      await _settle(tester);
+      expect(native.calls, <String>['update', 'clear', 'update']);
+      debugDefaultTargetPlatformOverride = null;
+    });
+  });
+
+  testWidgets('does not wait for the native view on iOS', (
+    WidgetTester tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final _FakeNativeViews native = _FakeNativeViews(
+      tester,
+      reportsCompositing: false,
+    );
+
+    await tester.pumpWidget(_screen(SecureRegion(child: _box(_red))));
+    await _settle(tester);
+    expect(native.calls, <String>['update']);
+    // Nothing listens there either.
+    expect(
+      await native.sendFromView(
+        native.created.single['id']! as int,
+        'composited',
+        true,
+      ),
+      isNull,
+    );
     debugDefaultTargetPlatformOverride = null;
   });
 
