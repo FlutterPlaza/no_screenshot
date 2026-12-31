@@ -1,5 +1,5 @@
 name: no_screenshot
-description: Flutter plugin to prevent screenshots, detect screen recording, and show blur/color/image overlays in the app switcher on Android, iOS, macOS, Linux, Windows, and Web.
+description: Prevent and detect screenshots and screen recording, hide a single widget from captures, blur values until revealed, and show blur, color or image overlays in the app switcher.
 version: 2.1.0
 homepage: https://flutterplaza.com
 repository: https://github.com/FlutterPlaza/no_screenshot

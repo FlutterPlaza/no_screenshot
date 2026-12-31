@@ -14,3 +14,4 @@ const startScreenRecordingListeningConst = 'startScreenRecordingListening';
 const stopScreenRecordingListeningConst = 'stopScreenRecordingListening';
 const screenshotMethodChannel = "com.flutterplaza.no_screenshot_methods";
 const screenshotEventChannel = "com.flutterplaza.no_screenshot_streams";
+const secureRegionViewType = "com.flutterplaza.no_screenshot/secure_region";

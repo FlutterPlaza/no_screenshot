@@ -103,6 +103,11 @@ class NoScreenshotPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activ
         eventChannel = EventChannel(flutterPluginBinding.binaryMessenger, SCREENSHOT_EVENT_CHANNEL)
         eventChannel.setStreamHandler(this)
 
+        flutterPluginBinding.platformViewRegistry.registerViewFactory(
+            SECURE_REGION_VIEW_TYPE,
+            SecureRegionViewFactory(flutterPluginBinding.binaryMessenger)
+        )
+
         initScreenshotObserver()
         registerLifecycleCallbacks()
     }
