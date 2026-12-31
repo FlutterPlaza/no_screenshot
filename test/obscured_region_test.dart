@@ -1,6 +1,5 @@
-import 'dart:typed_data';
-
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:no_screenshot/obscured_region.dart';
@@ -141,10 +140,13 @@ void main() {
     ) async {
       expect(RenderObscuringBlur.sigmaFor(const Size(60, 20)), 6);
       expect(RenderObscuringBlur.sigmaFor(const Size(300, 50)), 15);
-      // Within bounds: tiny children are still blurred, huge ones still show
-      // that something is there.
+      // A figure four times as tall takes four times the blur to hide: this
+      // is no place for a ceiling a headline amount would reach.
+      expect(RenderObscuringBlur.sigmaFor(const Size(900, 200)), 60);
+      // Within bounds all the same: tiny children are still blurred, and the
+      // blur stops growing where no text is that large.
       expect(RenderObscuringBlur.sigmaFor(const Size(60, 6)), 4);
-      expect(RenderObscuringBlur.sigmaFor(const Size(400, 400)), 24);
+      expect(RenderObscuringBlur.sigmaFor(const Size(2000, 1000)), 120);
 
       await tester.pumpWidget(_screen(ObscuredRegion(child: _speck())));
       expect(
@@ -411,6 +413,84 @@ void main() {
       expect(await _colorAt(tester, 30, 10), _red);
     });
 
+    testWidgets('keeps the keyboard focus out of the hidden child', (
+      WidgetTester tester,
+    ) async {
+      final ObscuredRegionController controller = ObscuredRegionController();
+      addTearDown(controller.dispose);
+      final FocusNode before = FocusNode(debugLabel: 'before');
+      final FocusNode hidden = FocusNode(debugLabel: 'hidden');
+      final FocusNode after = FocusNode(debugLabel: 'after');
+      addTearDown(before.dispose);
+      addTearDown(hidden.dispose);
+      addTearDown(after.dispose);
+
+      await tester.pumpWidget(
+        _screen(
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Focus(focusNode: before, child: _secret()),
+              ObscuredRegion(
+                controller: controller,
+                child: Focus(focusNode: hidden, child: _secret()),
+              ),
+              Focus(focusNode: after, child: _secret()),
+            ],
+          ),
+        ),
+      );
+
+      // Neither "next" on the keyboard nor the app itself can put the focus
+      // on a field or a button nobody can see: Enter would press it, and
+      // "select all" and "copy" would read it.
+      before.requestFocus();
+      await tester.pump();
+      before.nextFocus();
+      await tester.pump();
+      expect(after.hasPrimaryFocus, isTrue);
+      hidden.requestFocus();
+      await tester.pump();
+      expect(hidden.hasFocus, isFalse);
+
+      controller.reveal();
+      await tester.pump();
+      before.requestFocus();
+      await tester.pump();
+      before.nextFocus();
+      await tester.pump();
+      expect(hidden.hasPrimaryFocus, isTrue);
+    });
+
+    testWidgets('takes the keyboard focus away from a child it hides', (
+      WidgetTester tester,
+    ) async {
+      final ObscuredRegionController controller = ObscuredRegionController(
+        obscured: false,
+      );
+      addTearDown(controller.dispose);
+      final FocusNode field = FocusNode(debugLabel: 'field');
+      addTearDown(field.dispose);
+
+      await tester.pumpWidget(
+        _screen(
+          ObscuredRegion(
+            controller: controller,
+            child: Focus(focusNode: field, child: _secret()),
+          ),
+        ),
+      );
+      field.requestFocus();
+      await tester.pump();
+      expect(field.hasPrimaryFocus, isTrue);
+
+      // Hidden while it is being typed in, by the delay for example: what is
+      // typed next must not go on landing in it, unseen.
+      controller.obscure();
+      await tester.pump();
+      expect(field.hasFocus, isFalse);
+    });
+
     testWidgets('ignores taps when toggleOnTap is false', (
       WidgetTester tester,
     ) async {
@@ -630,6 +710,98 @@ void main() {
   });
 
   group('ObscuredRegionController', () {
+    testWidgets('hides the content when the app is hidden, in use or not', (
+      WidgetTester tester,
+    ) async {
+      addTearDown(
+        () => tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        ),
+      );
+      // Revealed on a page the user has left since: no region is around to
+      // see the app go, and the content must not be found revealed on that
+      // page the next day.
+      final ObscuredRegionController started = ObscuredRegionController(
+        obscured: false,
+      );
+      final ObscuredRegionController revealed = ObscuredRegionController()
+        ..reveal();
+      final ObscuredRegionController toggled = ObscuredRegionController()
+        ..toggle();
+      addTearDown(started.dispose);
+      addTearDown(revealed.dispose);
+      addTearDown(toggled.dispose);
+      int notifications = 0;
+      revealed.addListener(() => notifications++);
+
+      // A system dialog over the app does not hide the content.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      expect(started.isObscured, isFalse);
+      expect(revealed.isObscured, isFalse);
+      expect(toggled.isObscured, isFalse);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      expect(started.isObscured, isTrue);
+      expect(revealed.isObscured, isTrue);
+      expect(toggled.isObscured, isTrue);
+      expect(notifications, 1);
+
+      // Revealed again after that, it is hidden again the next time.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      revealed.reveal();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      expect(revealed.isObscured, isTrue);
+      expect(notifications, 3);
+    });
+
+    testWidgets('hides the content of an app that is paused or detached', (
+      WidgetTester tester,
+    ) async {
+      Future<void> send(AppLifecycleState state) {
+        return tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+          SystemChannels.lifecycle.name,
+          SystemChannels.lifecycle.codec.encodeMessage(state.toString()),
+          (_) {},
+        );
+      }
+
+      addTearDown(() => send(AppLifecycleState.resumed));
+      await send(AppLifecycleState.resumed);
+
+      for (final AppLifecycleState state in <AppLifecycleState>[
+        AppLifecycleState.paused,
+        AppLifecycleState.detached,
+      ]) {
+        final ObscuredRegionController controller = ObscuredRegionController(
+          obscured: false,
+        );
+        addTearDown(controller.dispose);
+
+        await send(state);
+        expect(controller.isObscured, isTrue, reason: '$state');
+        await send(AppLifecycleState.resumed);
+      }
+    });
+
+    testWidgets('stops watching the app once disposed', (
+      WidgetTester tester,
+    ) async {
+      addTearDown(
+        () => tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        ),
+      );
+      ObscuredRegionController(obscured: false).dispose();
+      (ObscuredRegionController()..reveal()).dispose();
+
+      // A controller that is gone has nothing to hide, or to tell anybody.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      expect(tester.takeException(), isNull);
+    });
+
     test('starts obscured and notifies only on changes', () {
       final ObscuredRegionController controller = ObscuredRegionController();
       addTearDown(controller.dispose);

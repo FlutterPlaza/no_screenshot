@@ -125,6 +125,10 @@ void main() {
       expect(await _masked(tester, '(1 234,56) kr', mask), '(••••••••) kr');
       // Digits of any script.
       expect(await _masked(tester, '٤٢٥٠ ر.س', mask), '•••• ر.س');
+      // And what counts without being a digit: a fraction, a Roman numeral.
+      expect(await _masked(tester, r'$4½', mask), r'$••');
+      expect(await _masked(tester, '¾ oz', mask), '• oz');
+      expect(await _masked(tester, 'Ⅻ kr', mask), '• kr');
     });
 
     testWidgets('date, ssn and phone keep the separators', (

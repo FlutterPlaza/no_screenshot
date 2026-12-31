@@ -21,6 +21,9 @@ import 'package:no_screenshot/src/obscuring_scope.dart';
 /// )
 /// ```
 ///
+/// The controller hides the content again when the app leaves the screen,
+/// whether or not a region is using it at that moment.
+///
 /// Dispose the controller when it is no longer needed.
 class ObscuredRegionController extends ChangeNotifier {
   /// Creates a controller. Content starts out hidden unless [obscured] is
@@ -28,17 +31,23 @@ class ObscuredRegionController extends ChangeNotifier {
   ObscuredRegionController({bool obscured = true, this.autoObscureAfter})
     : assert(autoObscureAfter == null || autoObscureAfter > Duration.zero),
       _obscured = obscured {
-    if (!obscured) _restartTimer();
+    if (!obscured) {
+      _restartTimer();
+      _watchApp();
+    }
   }
 
   /// How long content stays revealed before it is hidden again.
   ///
   /// When null, content stays revealed until [obscure] or [toggle] is called
-  /// or the app leaves the foreground.
+  /// or the app leaves the screen.
   final Duration? autoObscureAfter;
 
   bool _obscured;
   Timer? _timer;
+
+  /// Watches the app for as long as content is revealed.
+  AppLifecycleListener? _appListener;
 
   /// Whether content is currently hidden.
   bool get isObscured => _obscured;
@@ -47,6 +56,7 @@ class ObscuredRegionController extends ChangeNotifier {
   /// restarts [autoObscureAfter].
   void reveal() {
     _restartTimer();
+    _watchApp();
     if (!_obscured) return;
     _obscured = false;
     notifyListeners();
@@ -56,6 +66,8 @@ class ObscuredRegionController extends ChangeNotifier {
   void obscure() {
     _timer?.cancel();
     _timer = null;
+    _appListener?.dispose();
+    _appListener = null;
     if (_obscured) return;
     _obscured = true;
     notifyListeners();
@@ -70,9 +82,47 @@ class ObscuredRegionController extends ChangeNotifier {
     _timer = delay == null ? null : Timer(delay, obscure);
   }
 
+  /// Hides the content when the app leaves the screen.
+  ///
+  /// The controller does this itself, not the regions it is given to: content
+  /// revealed on one page must not still be revealed when the user comes
+  /// back to the app later and opens that page again.
+  void _watchApp() {
+    if (_appListener != null) return;
+    final WidgetsBinding binding;
+    try {
+      binding = WidgetsBinding.instance;
+    } catch (_) {
+      // No app is running yet (or at all, in a test of something else). The
+      // next call to [reveal] or [addListener] tries again.
+      return;
+    }
+    _appListener = AppLifecycleListener(
+      binding: binding,
+      onStateChange: _handleAppState,
+    );
+  }
+
+  void _handleAppState(AppLifecycleState state) {
+    // A system dialog over the app (a biometric prompt confirming the reveal,
+    // say) makes it inactive, and must not hide the content again.
+    if (state != AppLifecycleState.resumed &&
+        state != AppLifecycleState.inactive) {
+      obscure();
+    }
+  }
+
+  @override
+  void addListener(VoidCallback listener) {
+    super.addListener(listener);
+    if (!_obscured) _watchApp();
+  }
+
   @override
   void dispose() {
     _timer?.cancel();
+    _appListener?.dispose();
+    _appListener = null;
     super.dispose();
   }
 }
@@ -131,7 +181,7 @@ abstract class ObscuringMethod {
   ///
   /// Put [child] somewhere in the result (painted or not) for it to keep its
   /// state, and for the region to keep its size, while it is hidden. Whatever
-  /// is returned cannot be interacted with, selected, or read by
+  /// is returned cannot be interacted with, focused, selected, or read by
   /// accessibility services.
   ///
   /// A `SecureRegion` inside the hidden child calls this again for its own
@@ -228,11 +278,16 @@ class _BuilderObscuringMethod extends ObscuringMethod {
 /// elsewhere, to keep several regions in step, or to hide the content again
 /// after a delay.
 ///
-/// The child is hidden again whenever the app leaves the foreground. Flutter
+/// The child is hidden again whenever the app leaves the screen. Flutter
 /// stops drawing at that point, so the picture the system keeps for the app
 /// switcher still shows what was on screen; combine the region with a
 /// `SecureRegion` or with one of the app switcher overlays of this plugin to
 /// keep a revealed value out of it.
+///
+/// A method only changes what Flutter itself paints. A native view inside the
+/// child (a map, a web view, a video) is drawn by the platform and is not
+/// blurred; hide such a child with [ObscuringMethod.dots] or
+/// [ObscuringMethod.placeholder], which do not paint the child at all.
 ///
 /// An [ObscuredRegion] only protects against onlookers: a blurred child is
 /// still painted, and a revealed one is ordinary screen content. To also keep
@@ -259,8 +314,9 @@ class ObscuredRegion extends StatefulWidget {
 
   /// The widget to hide until revealed.
   ///
-  /// While hidden it cannot be interacted with, selected, or read by
-  /// accessibility services.
+  /// While hidden it cannot be interacted with, focused, selected, or read by
+  /// accessibility services. A field in it that is being typed in gives up
+  /// the keyboard when it is hidden.
   final Widget child;
 
   /// Reveals and hides the child.
@@ -289,7 +345,6 @@ class _ObscuredRegionState extends State<ObscuredRegion> {
   // method wraps it in.
   final GlobalKey _childKey = GlobalKey(debugLabel: 'ObscuredRegion child');
   ObscuredRegionController? _ownController;
-  late final AppLifecycleListener _lifecycle;
 
   ObscuredRegionController get _controller =>
       widget.controller ?? (_ownController ??= ObscuredRegionController());
@@ -298,9 +353,6 @@ class _ObscuredRegionState extends State<ObscuredRegion> {
   void initState() {
     super.initState();
     _controller.addListener(_handleChange);
-    // `hidden` rather than `inactive`: a system dialog over the app (a
-    // biometric prompt confirming the reveal, say) must not hide it again.
-    _lifecycle = AppLifecycleListener(onHide: () => _controller.obscure());
   }
 
   @override
@@ -317,7 +369,6 @@ class _ObscuredRegionState extends State<ObscuredRegion> {
 
   @override
   void dispose() {
-    _lifecycle.dispose();
     _controller.removeListener(_handleChange);
     _ownController?.dispose();
     super.dispose();
@@ -347,6 +398,11 @@ class _ObscuredRegionState extends State<ObscuredRegion> {
         ),
       );
     }
+    // Pointers are not the only way in: without this the keyboard could still
+    // move the focus to a hidden field or button and use it. Kept in place
+    // while the child is revealed, so that a field that has the focus loses
+    // it at the moment the child is hidden.
+    result = ExcludeFocus(excluding: obscured, child: result);
     result = ObscuringScope(method: method, child: result);
     if (widget.toggleOnTap) {
       result = GestureDetector(

@@ -4,7 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'package:no_screenshot/obscured_region.dart';
 import 'package:no_screenshot/src/obscuring_blur.dart';
 
-final RegExp _digit = RegExp(r'\p{Nd}', unicode: true);
+final RegExp _number = RegExp(r'\p{N}', unicode: true);
 final RegExp _letterOrDigit = RegExp(r'[\p{L}\p{N}]', unicode: true);
 
 /// Chooses which characters of an [ObscuredText] are hidden, and which stay
@@ -25,7 +25,8 @@ abstract class ObscuringMask {
   ///
   /// Everything from the first digit to the last one is hidden, separators
   /// included: left readable, the grouping of `▒,▒▒▒.▒▒` would say how large
-  /// the amount is.
+  /// the amount is. Digits of any script count, and so do fractions such as
+  /// `½`.
   static const ObscuringMask money = _MoneyMask();
 
   /// For a date, such as a date of birth: hides the digits and the letters
@@ -101,7 +102,7 @@ class _MoneyMask extends ObscuringMask {
 
   @override
   Iterable<TextRange> hiddenRanges(String text) {
-    final List<RegExpMatch> digits = _digit.allMatches(text).toList();
+    final List<RegExpMatch> digits = _number.allMatches(text).toList();
     if (digits.isEmpty) return const <TextRange>[];
     return <TextRange>[
       TextRange(start: digits.first.start, end: digits.last.end),

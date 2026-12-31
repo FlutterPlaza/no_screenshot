@@ -46,10 +46,12 @@ class RenderObscuringBlur extends RenderProxyBox {
   /// The blur used for a child of [size] when none is asked for.
   ///
   /// A line of text is about 1.4 times as tall as its font size, so this
-  /// spreads every glyph over its neighbors whatever the size of the text.
-  /// The upper bound keeps large children from turning into a flat color.
+  /// spreads every glyph over its neighbors whatever the size of the text:
+  /// a blur has to grow with what it hides, or a large enough figure can
+  /// still be made out through it. The upper bound is there for the engine,
+  /// and is only reached by a child over 400 pixels along its shorter side.
   static double sigmaFor(Size size) =>
-      (size.shortestSide * 0.3).clamp(4.0, 24.0);
+      (size.shortestSide * 0.3).clamp(4.0, 120.0);
 
   final LayerHandle<ClipRectLayer> _clipLayer = LayerHandle<ClipRectLayer>();
   final LayerHandle<ShaderMaskLayer> _fadeAcrossLayer =
