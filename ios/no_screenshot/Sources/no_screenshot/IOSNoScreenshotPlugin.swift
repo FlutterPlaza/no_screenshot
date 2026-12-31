@@ -753,6 +753,9 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         NotificationCenter.default.removeObserver(self)
         isRecordingListening = false
         stopObservingHostWindow()
+        // Hand the window's layer back so it is not left inside a secure
+        // canvas that nothing owns any more.
+        disablePreventScreenshot()
     }
 
     private func startEventPoll() {
