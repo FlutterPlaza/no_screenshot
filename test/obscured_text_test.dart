@@ -231,6 +231,84 @@ void main() {
       expect(await _masked(tester, 'abcdefgh', mask), '•••def••');
     });
 
+    testWidgets('money leaves what is around the amount as it is', (
+      WidgetTester tester,
+    ) async {
+      const ObscuringMask mask = ObscuringMask.money;
+      // A currency written after the amount without a space...
+      expect(await _masked(tester, '1,000円', mask), '•••••円');
+      expect(await _masked(tester, '100kr', mask), '•••kr');
+      // ...which is also where a magnitude goes, and that says a lot.
+      expect(await _masked(tester, r'$1.2M', mask), r'$•••M');
+      expect(await _masked(tester, '1.2 million', mask), '••• million');
+    });
+
+    testWidgets('custom takes ranges however they come', (
+      WidgetTester tester,
+    ) async {
+      Future<String> hide(List<TextRange> ranges) =>
+          _masked(tester, '0123456789', ObscuringMask.custom((_) => ranges));
+
+      // The wrong way round, alone and next to one that is not.
+      expect(
+        await hide(const <TextRange>[TextRange(start: 9, end: 4)]),
+        '0123•••••9',
+      );
+      expect(
+        await hide(const <TextRange>[
+          TextRange(start: 0, end: 2),
+          TextRange(start: 9, end: 4),
+        ]),
+        '••23•••••9',
+      );
+      // Past the end of the text, and from before its start.
+      expect(
+        await hide(const <TextRange>[
+          TextRange(start: 0, end: 1),
+          TextRange(start: 7, end: 99),
+        ]),
+        '•123456•••',
+      );
+      expect(
+        await hide(const <TextRange>[
+          TextRange(start: -1, end: 2),
+          TextRange(start: 9, end: 10),
+        ]),
+        '••2345678•',
+      );
+      // One inside another, and after it one that starts later.
+      expect(
+        await hide(const <TextRange>[
+          TextRange(start: 1, end: 7),
+          TextRange(start: 2, end: 3),
+          TextRange(start: 8, end: 9),
+        ]),
+        '0••••••7•9',
+      );
+      // An empty one hides nothing, wherever it is.
+      expect(
+        await hide(const <TextRange>[
+          TextRange(start: 0, end: 1),
+          TextRange.collapsed(5),
+          TextRange.empty,
+        ]),
+        '•123456789',
+      );
+      expect(
+        await _masked(
+          tester,
+          'a😀b',
+          ObscuringMask.custom(
+            (_) => const <TextRange>[
+              TextRange(start: 0, end: 1),
+              TextRange.collapsed(2),
+            ],
+          ),
+        ),
+        '•😀b',
+      );
+    });
+
     testWidgets('hides everything rather than nothing', (
       WidgetTester tester,
     ) async {

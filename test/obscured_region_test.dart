@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -54,11 +56,11 @@ Widget _speck() => const SizedBox(
   ),
 );
 
-/// The color on the fake screen at [x], [y].
-Future<Color> _colorAt(WidgetTester tester, int x, int y) async {
+/// The fake screen, in RGBA.
+Future<ByteData> _screenPixels(WidgetTester tester) async {
   final RenderRepaintBoundary boundary = tester
       .renderObject<RenderRepaintBoundary>(find.byKey(_screenKey));
-  final ByteData bytes = (await tester.runAsync<ByteData?>(() async {
+  return (await tester.runAsync<ByteData?>(() async {
     final image = await boundary.toImage();
     try {
       return await image.toByteData();
@@ -66,6 +68,11 @@ Future<Color> _colorAt(WidgetTester tester, int x, int y) async {
       image.dispose();
     }
   }))!;
+}
+
+/// The color on the fake screen at [x], [y].
+Future<Color> _colorAt(WidgetTester tester, int x, int y) async {
+  final ByteData bytes = await _screenPixels(tester);
   final int i = (y * 200 + x) * 4;
   return Color.fromARGB(
     bytes.getUint8(i + 3),
@@ -73,6 +80,38 @@ Future<Color> _colorAt(WidgetTester tester, int x, int y) async {
     bytes.getUint8(i + 1),
     bytes.getUint8(i + 2),
   );
+}
+
+/// Where on the fake screen something is plain red, as (x, y).
+Future<List<(int, int)>> _redPixels(WidgetTester tester) async {
+  final ByteData bytes = await _screenPixels(tester);
+  return <(int, int)>[
+    for (int i = 0; i < bytes.lengthInBytes; i += 4)
+      if (bytes.getUint8(i) > 200 &&
+          bytes.getUint8(i + 1) < 60 &&
+          bytes.getUint8(i + 2) < 60)
+        ((i ~/ 4) % 200, (i ~/ 4) ~/ 200),
+  ];
+}
+
+/// Tells Flutter about the state of the app the way the platform does, which
+/// has it pass through the states in between as well.
+Future<void> _sendLifecycle(WidgetTester tester, AppLifecycleState state) {
+  return tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+    SystemChannels.lifecycle.name,
+    SystemChannels.lifecycle.codec.encodeMessage(state.toString()),
+    (_) {},
+  );
+}
+
+/// Calls [onState] whenever the state of the app changes.
+class _AppObserver with WidgetsBindingObserver {
+  _AppObserver(this.onState);
+
+  final void Function(AppLifecycleState state) onState;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) => onState(state);
 }
 
 /// Matches a color in which next to nothing of the red speck is left.
@@ -626,6 +665,73 @@ void main() {
       expect(await _colorAt(tester, 30, 10), _blurredAway);
     });
 
+    for (final (String name, ObscuringMethod method)
+        in <(String, ObscuringMethod)>[
+          ('blur', const ObscuringMethod.blur()),
+          ('dots', const ObscuringMethod.dots(color: _blue)),
+        ]) {
+      testWidgets('$name: keeps a hero in the hidden child from flying', (
+        WidgetTester tester,
+      ) async {
+        final GlobalKey<NavigatorState> navigator = GlobalKey<NavigatorState>();
+        final HeroController heroes = HeroController();
+        addTearDown(heroes.dispose);
+        final ObscuredRegionController controller = ObscuredRegionController();
+        addTearDown(controller.dispose);
+        Route<void> page(Alignment alignment) => PageRouteBuilder<void>(
+          transitionDuration: const Duration(milliseconds: 300),
+          pageBuilder: (_, _, _) => Align(
+            alignment: alignment,
+            child: ObscuredRegion(
+              controller: controller,
+              method: method,
+              toggleOnTap: false,
+              child: Hero(tag: 'secret', child: _speck()),
+            ),
+          ),
+        );
+        Future<void> openSecondPage() async {
+          navigator.currentState!.push(page(Alignment.bottomRight));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 150));
+        }
+
+        await tester.pumpWidget(
+          _screen(
+            Navigator(
+              key: navigator,
+              observers: <NavigatorObserver>[heroes],
+              onGenerateRoute: (_) => page(Alignment.topLeft),
+            ),
+          ),
+        );
+        expect(await _redPixels(tester), isEmpty);
+
+        // A hero flies in the overlay of the navigator, above the pages and
+        // outside whatever hides it on either of them.
+        await openSecondPage();
+        expect(await _redPixels(tester), isEmpty);
+        await tester.pumpAndSettle();
+        expect(await _redPixels(tester), isEmpty);
+
+        // Revealed, it flies like any other: half way through, the speck is
+        // on neither page.
+        navigator.currentState!.pop();
+        await tester.pumpAndSettle();
+        controller.reveal();
+        await tester.pump();
+        expect(await _redPixels(tester), hasLength(4));
+        await openSecondPage();
+        final List<(int, int)> flying = await _redPixels(tester);
+        expect(flying, isNotEmpty);
+        for (final (int x, int y) in flying) {
+          expect(x, inExclusiveRange(40, 160));
+          expect(y, inExclusiveRange(20, 180));
+        }
+        await tester.pumpAndSettle();
+      });
+    }
+
     testWidgets('announces a label instead of the hidden child', (
       WidgetTester tester,
     ) async {
@@ -783,6 +889,144 @@ void main() {
         expect(controller.isObscured, isTrue, reason: '$state');
         await send(AppLifecycleState.resumed);
       }
+    });
+
+    testWidgets('reveals nothing while the app is off screen', (
+      WidgetTester tester,
+    ) async {
+      addTearDown(() => _sendLifecycle(tester, AppLifecycleState.resumed));
+      await _sendLifecycle(tester, AppLifecycleState.resumed);
+
+      for (final AppLifecycleState state in <AppLifecycleState>[
+        // A window that is minimized, a tab that is not the one shown.
+        AppLifecycleState.hidden,
+        // An app in the background of a phone.
+        AppLifecycleState.paused,
+      ]) {
+        final ObscuredRegionController controller = ObscuredRegionController(
+          autoObscureAfter: const Duration(seconds: 30),
+        );
+        addTearDown(controller.dispose);
+        int notifications = 0;
+        controller.addListener(() => notifications++);
+
+        // A timer, a message, an answer that took its time: nobody is
+        // looking now, and nobody can say who will be later.
+        await _sendLifecycle(tester, state);
+        controller.reveal();
+        expect(controller.isObscured, isTrue, reason: '$state');
+        controller.toggle();
+        expect(controller.isObscured, isTrue, reason: '$state');
+        expect(notifications, 0, reason: '$state');
+
+        await _sendLifecycle(tester, AppLifecycleState.resumed);
+        expect(controller.isObscured, isTrue, reason: '$state');
+        // Nothing was left running either.
+        await tester.pump(const Duration(seconds: 31));
+        expect(notifications, 0, reason: '$state');
+
+        controller.reveal();
+        expect(controller.isObscured, isFalse, reason: '$state');
+        controller.obscure();
+      }
+    });
+
+    testWidgets('reveals once the app is back, for who waits for that', (
+      WidgetTester tester,
+    ) async {
+      addTearDown(() => _sendLifecycle(tester, AppLifecycleState.resumed));
+      await _sendLifecycle(tester, AppLifecycleState.resumed);
+      final ObscuredRegionController controller = ObscuredRegionController();
+      addTearDown(controller.dispose);
+
+      // A sign-in page that took over the screen. Its answer can reach the
+      // app before the news that the app is on screen again.
+      await _sendLifecycle(tester, AppLifecycleState.paused);
+      bool asked = false;
+      unawaited(
+        tester.binding.endOfFrame.then((_) {
+          asked = true;
+          controller.reveal();
+        }),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      expect(asked, isFalse);
+      expect(controller.isObscured, isTrue);
+
+      await _sendLifecycle(tester, AppLifecycleState.resumed);
+      await tester.pump();
+      expect(asked, isTrue);
+      expect(controller.isObscured, isFalse);
+    });
+
+    testWidgets('reveals under a system dialog', (WidgetTester tester) async {
+      addTearDown(() => _sendLifecycle(tester, AppLifecycleState.resumed));
+      await _sendLifecycle(tester, AppLifecycleState.resumed);
+      final ObscuredRegionController controller = ObscuredRegionController();
+      addTearDown(controller.dispose);
+
+      // The prompt that asks for a fingerprint is still up when the app is
+      // told the answer.
+      await _sendLifecycle(tester, AppLifecycleState.inactive);
+      controller.reveal();
+      expect(controller.isObscured, isFalse);
+      await _sendLifecycle(tester, AppLifecycleState.resumed);
+      expect(controller.isObscured, isFalse);
+    });
+
+    testWidgets('leaves content that starts revealed off screen as it is', (
+      WidgetTester tester,
+    ) async {
+      addTearDown(() => _sendLifecycle(tester, AppLifecycleState.resumed));
+      await _sendLifecycle(tester, AppLifecycleState.resumed);
+
+      for (final AppLifecycleState state in <AppLifecycleState>[
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+      ]) {
+        await _sendLifecycle(tester, state);
+        final ObscuredRegionController controller = ObscuredRegionController(
+          obscured: false,
+        );
+        addTearDown(controller.dispose);
+
+        // On its way back from the background of a phone the app is said to
+        // be hidden once more, which is not the same as leaving.
+        await _sendLifecycle(tester, AppLifecycleState.resumed);
+        expect(controller.isObscured, isFalse, reason: '$state');
+
+        await _sendLifecycle(tester, state);
+        expect(controller.isObscured, isTrue, reason: '$state');
+        await _sendLifecycle(tester, AppLifecycleState.resumed);
+      }
+    });
+
+    testWidgets('can be hidden and disposed of while the app is leaving', (
+      WidgetTester tester,
+    ) async {
+      addTearDown(() => _sendLifecycle(tester, AppLifecycleState.resumed));
+      await _sendLifecycle(tester, AppLifecycleState.resumed);
+      final ObscuredRegionController hidden = ObscuredRegionController();
+      final ObscuredRegionController disposed = ObscuredRegionController();
+      addTearDown(hidden.dispose);
+
+      // An app that hides its values itself when it leaves, as many do, and
+      // drops what it no longer needs. It is told before the controllers
+      // are, which only start watching once they reveal something.
+      final _AppObserver appsOwn = _AppObserver((AppLifecycleState state) {
+        if (state != AppLifecycleState.hidden) return;
+        hidden.obscure();
+        disposed.dispose();
+      });
+      tester.binding.addObserver(appsOwn);
+      addTearDown(() => tester.binding.removeObserver(appsOwn));
+      hidden.reveal();
+      disposed.reveal();
+
+      await _sendLifecycle(tester, AppLifecycleState.paused);
+      expect(tester.takeException(), isNull);
+      expect(hidden.isObscured, isTrue);
     });
 
     testWidgets('stops watching the app once disposed', (

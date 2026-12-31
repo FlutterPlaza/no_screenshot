@@ -22,7 +22,10 @@ import 'package:no_screenshot/src/obscuring_scope.dart';
 /// ```
 ///
 /// The controller hides the content again when the app leaves the screen,
-/// whether or not a region is using it at that moment.
+/// whether or not a region is using it at that moment, and does not reveal
+/// anything while the app is off screen: nobody can say who will be looking
+/// when it comes back. See [reveal] for what that means after an
+/// authentication that took over the screen.
 ///
 /// Dispose the controller when it is no longer needed.
 class ObscuredRegionController extends ChangeNotifier {
@@ -47,14 +50,25 @@ class ObscuredRegionController extends ChangeNotifier {
   Timer? _timer;
 
   /// Watches the app for as long as content is revealed.
-  AppLifecycleListener? _appListener;
+  _AppWatch? _appWatch;
 
   /// Whether content is currently hidden.
   bool get isObscured => _obscured;
 
   /// Shows the content. Calling this while content is already revealed
   /// restarts [autoObscureAfter].
+  ///
+  /// Does nothing while the app is off screen; [isObscured] says afterwards
+  /// whether the content is shown. The answer to an authentication that took
+  /// over the screen can arrive before the app is back, the result of a
+  /// sign-in page on Android for one. Wait for the app first there:
+  ///
+  /// ```dart
+  /// await WidgetsBinding.instance.endOfFrame;
+  /// controller.reveal();
+  /// ```
   void reveal() {
+    if (!_AppWatch.isShown(_binding?.lifecycleState)) return;
     _restartTimer();
     _watchApp();
     if (!_obscured) return;
@@ -66,8 +80,7 @@ class ObscuredRegionController extends ChangeNotifier {
   void obscure() {
     _timer?.cancel();
     _timer = null;
-    _appListener?.dispose();
-    _appListener = null;
+    _stopWatchingApp();
     if (_obscured) return;
     _obscured = true;
     notifyListeners();
@@ -82,34 +95,37 @@ class ObscuredRegionController extends ChangeNotifier {
     _timer = delay == null ? null : Timer(delay, obscure);
   }
 
+  /// The app this controller is used in, if one is running.
+  static WidgetsBinding? get _binding {
+    try {
+      return WidgetsBinding.instance;
+    } catch (_) {
+      // No app is running yet (or at all, in a test of something else).
+      return null;
+    }
+  }
+
   /// Hides the content when the app leaves the screen.
   ///
   /// The controller does this itself, not the regions it is given to: content
   /// revealed on one page must not still be revealed when the user comes
   /// back to the app later and opens that page again.
   void _watchApp() {
-    if (_appListener != null) return;
-    final WidgetsBinding binding;
-    try {
-      binding = WidgetsBinding.instance;
-    } catch (_) {
-      // No app is running yet (or at all, in a test of something else). The
-      // next call to [reveal] or [addListener] tries again.
-      return;
-    }
-    _appListener = AppLifecycleListener(
-      binding: binding,
-      onStateChange: _handleAppState,
-    );
+    if (_appWatch != null) return;
+    // Without an app to watch, the next call to [reveal] or [addListener]
+    // tries again.
+    final WidgetsBinding? binding = _binding;
+    if (binding == null) return;
+    final _AppWatch watch = _AppWatch(binding, this);
+    _appWatch = watch;
+    binding.addObserver(watch);
   }
 
-  void _handleAppState(AppLifecycleState state) {
-    // A system dialog over the app (a biometric prompt confirming the reveal,
-    // say) makes it inactive, and must not hide the content again.
-    if (state != AppLifecycleState.resumed &&
-        state != AppLifecycleState.inactive) {
-      obscure();
-    }
+  void _stopWatchingApp() {
+    final _AppWatch? watch = _appWatch;
+    if (watch == null) return;
+    _appWatch = null;
+    watch.binding.removeObserver(watch);
   }
 
   @override
@@ -121,9 +137,47 @@ class ObscuredRegionController extends ChangeNotifier {
   @override
   void dispose() {
     _timer?.cancel();
-    _appListener?.dispose();
-    _appListener = null;
+    _stopWatchingApp();
     super.dispose();
+  }
+}
+
+/// Hides the content of an [ObscuredRegionController] when the app leaves the
+/// screen.
+///
+/// An observer of its own and not an `AppLifecycleListener`: the controller
+/// stops watching from wherever [ObscuredRegionController.obscure] is called,
+/// which may be while Flutter is telling its observers about the app, and a
+/// listener must not be disposed of then.
+class _AppWatch with WidgetsBindingObserver {
+  _AppWatch(this.binding, this.controller)
+    : _shown = isShown(binding.lifecycleState);
+
+  final WidgetsBinding binding;
+  final ObscuredRegionController controller;
+
+  /// Whether the app was on screen when Flutter last said.
+  bool _shown;
+
+  // A system dialog over the app (a biometric prompt confirming the reveal,
+  // say) makes it inactive, and must not hide the content again.
+  static bool isShown(AppLifecycleState? state) =>
+      state == null ||
+      state == AppLifecycleState.resumed ||
+      state == AppLifecycleState.inactive;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final bool wasShown = _shown;
+    _shown = isShown(state);
+    // Flutter finishes telling the observers it had when it started, this
+    // one included even if the controller has stopped it since.
+    if (!identical(controller._appWatch, this)) return;
+    // Only leaving hides. An app that comes back from the background is
+    // reported as hidden once more on its way, which must not hide what a
+    // controller created revealed in the meantime shows: it would on a
+    // phone and not on a computer, where there is no such report.
+    if (wasShown && !_shown) controller.obscure();
   }
 }
 
@@ -289,6 +343,12 @@ class _BuilderObscuringMethod extends ObscuringMethod {
 /// blurred; hide such a child with [ObscuringMethod.dots] or
 /// [ObscuringMethod.placeholder], which do not paint the child at all.
 ///
+/// Nor does a method reach what the child has painted elsewhere: an `Ink`
+/// decoration, which the `Material` above paints (put a `Material` inside the
+/// region), or a menu or a tooltip the child opened before it was hidden. A
+/// `Hero` in the child does not fly while the child is hidden, as its flight
+/// would be painted above the page.
+///
 /// An [ObscuredRegion] only protects against onlookers: a blurred child is
 /// still painted, and a revealed one is ordinary screen content. To also keep
 /// it out of screenshots and screen recordings, combine it with a
@@ -403,6 +463,9 @@ class _ObscuredRegionState extends State<ObscuredRegion> {
     // while the child is revealed, so that a field that has the focus loses
     // it at the moment the child is hidden.
     result = ExcludeFocus(excluding: obscured, child: result);
+    // A hero flies above the page, where nothing hides it. While the child
+    // is hidden, a hero in it stays where it is instead.
+    result = HeroMode(enabled: !obscured, child: result);
     result = ObscuringScope(method: method, child: result);
     if (widget.toggleOnTap) {
       result = GestureDetector(

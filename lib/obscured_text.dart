@@ -27,6 +27,12 @@ abstract class ObscuringMask {
   /// included: left readable, the grouping of `▒,▒▒▒.▒▒` would say how large
   /// the amount is. Digits of any script count, and so do fractions such as
   /// `½`.
+  ///
+  /// What comes before the first digit and after the last one is taken for
+  /// the currency, whatever it is. A sign in front of the amount stays
+  /// readable, and so does a magnitude written after it, as in `$1.2M`,
+  /// `1万円` and `1.2 million`: hide such a text with [all] or with a mask of
+  /// your own.
   static const ObscuringMask money = _MoneyMask();
 
   /// For a date, such as a date of birth: hides the digits and the letters
@@ -82,9 +88,11 @@ abstract class ObscuringMask {
   /// the ones [String.substring] takes.
   ///
   /// The ranges may come in any order and may overlap. A character that is
-  /// only partly inside a range is hidden. When nothing is returned for a
-  /// text that is not empty, all of it is hidden: a mask that does not
-  /// recognize what it is given must not end up showing it.
+  /// only partly inside a range is hidden. A range that is the wrong way
+  /// round hides what is between its two ends, and one that reaches past the
+  /// text hides up to there. When nothing is returned for a text that is not
+  /// empty, all of it is hidden: a mask that does not recognize what it is
+  /// given must not end up showing it.
   Iterable<TextRange> hiddenRanges(String text);
 }
 
@@ -198,8 +206,13 @@ List<_Run> _split(String text, ObscuringMask mask) {
   if (text.isEmpty) return const <_Run>[];
   final List<TextRange> ranges = <TextRange>[
     for (final TextRange range in mask.hiddenRanges(text))
-      if (range.isValid && range.end > 0 && range.start < text.length)
-        if (range.start < range.end) range,
+      // A range that is the wrong way round, or reaches past the text, still
+      // says what to hide. Dropping it would show that.
+      if (range.start != range.end)
+        TextRange(
+          start: math.min(range.start, range.end),
+          end: math.max(range.start, range.end),
+        ),
   ]..sort((TextRange a, TextRange b) => a.start.compareTo(b.start));
 
   final List<_Run> runs = <_Run>[];
