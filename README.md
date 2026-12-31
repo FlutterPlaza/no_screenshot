@@ -503,8 +503,10 @@ The native view only ever holds a picture of the child as it is being drawn. It 
 - The region is a platform view. On Android it uses Hybrid Composition, which slows down rendering of the whole Flutter view while a region is on screen.
 - On Android the region is an opaque rectangle. It is filled with `backgroundColor` or, when that is not set, with the color of the nearest ancestor that paints a plain one (a `Material`, a `ColoredBox`, a `DecoratedBox`). Set `backgroundColor` where that guess is wrong, over a gradient or an image for example. The rectangle does not fade with route transitions, and ink splashes do not show through it.
 - The native copy trails the child by a frame or two. The region is empty until the first copy arrives, and again for a moment each time it comes back on screen: when the app returns to the foreground, when the page above it is closed, when its tab is selected, when it scrolls back into view. Use it for content that is static or changes occasionally, not for animations or video.
-- The child is clipped to its bounds, and must not contain platform views or textures. A `SecureRegion` inside another one is simply part of it.
-- Overlays the child opens elsewhere (menus, tooltips, text selection handles) are ordinary Flutter content and are not protected.
+- The child is clipped to its bounds, and must not contain platform views, textures, or an `Overlay` or a `Navigator` of its own. A `SecureRegion` inside another one is simply part of it.
+- A region can be up to 16 384 device pixels long on a side and 16 777 216 device pixels in all (4 096 by 4 096, say). A larger one stays empty and reports an error.
+- Only what the child paints in its own place is protected. What it has painted elsewhere is ordinary Flutter content: overlays it opens (menus, tooltips, text selection handles, the item being dragged out of a reorderable list) and `Ink` decorations, which the `Material` above the region paints. Put a `SecureRegion` around the content of the overlay, and a `Material` inside the region, to protect those as well.
+- A `Hero` inside the region does not fly: its flight would be painted above the page, in the open. Put the `Hero` around the `SecureRegion` instead. What flies is then a region of its own.
 - iOS apps running on a Mac ("Designed for iPad") are shown normally but not protected.
 
 #### ObscuredRegion: hide a value until the user reveals it
@@ -534,7 +536,7 @@ ObscuredRegion(controller: controller, child: Text(balance)),
 ObscuredRegion(controller: controller, child: Text(accountNumber)),
 ```
 
-The value is hidden again whenever the app leaves the screen. The controller sees to that itself, so a value revealed on one page is not found revealed on it the next day, whether or not the page was open when the user left the app. While hidden, the child keeps its state, cannot be tapped, focused or selected, and is replaced by `semanticsLabel` (`'Hidden'` unless you pass a translation) for screen readers. A field that is being typed in gives up the keyboard when it is hidden.
+The value is hidden again whenever the app leaves the screen. The controller sees to that itself, so a value revealed on one page is not found revealed on it the next day, whether or not the page was open when the user left the app. Nothing is revealed while the app is off screen either: `reveal()` does nothing then. The answer to an authentication that took over the whole screen can arrive before the app is back (the result of a sign-in page on Android, for one); there, `await WidgetsBinding.instance.endOfFrame` before calling `reveal()`. While hidden, the child keeps its state, cannot be tapped, focused or selected, and is replaced by `semanticsLabel` (`'Hidden'` unless you pass a translation) for screen readers. A field that is being typed in gives up the keyboard when it is hidden.
 
 **Choosing how the child is hidden.** Blur is the default; pass another `method`, or write your own:
 
@@ -573,6 +575,8 @@ ObscuredRegion(method: const BlackBar(), child: Text(iban))
 
 > **Note:** A method changes what Flutter paints. A native view inside the child (a map, a web view, a video) is drawn by the platform and is not blurred; hide such a child with `ObscuringMethod.dots()` or `ObscuringMethod.placeholder()`, which do not paint it at all.
 
+> **Note:** A method only reaches what the child paints in its own place. An `Ink` decoration is painted by the `Material` above the region (put a `Material` inside the region), and a menu or a tooltip the child opened before it was hidden stays as it is. A `Hero` in the child does not fly while the child is hidden.
+
 #### ObscuredText: hide a text, keep its format readable
 
 `ObscuredText` hides a text the way payroll and banking apps do: the currency symbol of an amount or the separators of a date stay readable, and the value itself is blurred in place, so nothing moves when it is revealed.
@@ -592,7 +596,7 @@ The `mask` decides which characters are hidden:
 | Mask | Hides | Leaves readable |
 |---|---|---|
 | `ObscuringMask.all` (default) | Everything | Nothing |
-| `ObscuringMask.money` | The amount, from its first digit to its last (fractions such as `½` included) | The currency symbol or code, and a sign |
+| `ObscuringMask.money` | The amount, from its first digit to its last (fractions such as `½` included) | What is before and after it: the currency symbol or code, a sign, and a magnitude such as the `M` of `$1.2M` |
 | `ObscuringMask.date` | Digits and letters | The separators |
 | `ObscuringMask.ssn` | Digits and letters | The separators |
 | `ObscuringMask.phone` | Digits and letters | `+`, brackets, dashes and spaces |
@@ -621,7 +625,7 @@ class IbanMask extends ObscuringMask {
 ObscuredText(iban, mask: const IbanMask())
 ```
 
-A mask that finds nothing to hide in a text hides all of it, so a value in a format it does not recognize is never shown by accident.
+A mask that finds nothing to hide in a text hides all of it, so a value in a format it does not recognize is never shown by accident. The ranges a mask returns may overlap and come in any order; one that is the wrong way round hides what is between its two ends.
 
 Set `obscuringCharacter` to replace the hidden characters instead of blurring them (`•••• •••• •••• 4242`). `ObscuredText` otherwise takes the `controller`, `toggleOnTap` and `semanticsLabel` of an `ObscuredRegion`, and the usual settings of a `Text` (`style`, `textAlign`, `maxLines`, and so on).
 
