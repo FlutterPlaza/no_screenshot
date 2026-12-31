@@ -149,13 +149,13 @@ SecureRegion(child: ObscuredText(netPay, mask: ObscuringMask.money))
 
 #### Limitations of `SecureRegion`
 
-`SecureRegion` is experimental. Know these before relying on it:
+`SecureRegion` is experimental. Before you rely on it:
 
-- **On Android, an app that shows regions can stop responding while its window is resized continuously,** for example while the edge of a freeform or desktop-mode window is dragged. The cause is a deadlock in Flutter's engine that every app with a Hybrid Composition view is exposed to ([flutter/flutter#196508](https://github.com/flutter/flutter/issues/196508)), and the plugin cannot prevent it. It needs Flutter to have drawn something over a region first: a dialog or a menu above one, or an `ObscuredRegion` that blurs around a `SecureRegion`. Put the `SecureRegion` on the outside, as above, and nothing is drawn over it. Rotating the device has not caused it in testing.
-- **On Android a region slows rendering down and is an opaque rectangle.** It is a Hybrid Composition platform view, which slows down the whole Flutter view while one is on screen, and it is filled with `backgroundColor` or the nearest plain color behind it.
-- **What a region shows trails its child by a frame or two.** It is empty for a moment each time it comes back on screen and, on Android, after a rotation; while a window is being resized it can stay empty until the size settles. Use it for values that are static or change occasionally, not for animations or video.
-- **Only what the child paints in its own place is protected,** not the menus, tooltips or other overlays it opens. The child must not contain platform views, textures, or a `Navigator` or an `Overlay` of its own.
-- **macOS, Linux, Windows and the Web show the child unprotected** (check `SecureRegion.isSupported`), and so does an iOS app running on a Mac.
+- **On Android, the app can freeze while its window is resized continuously,** as when the edge of a freeform or desktop-mode window is dragged. It can happen once Flutter has drawn something over a region: a dialog, a menu, or the blur of an `ObscuredRegion` around it. Put the `SecureRegion` on the outside, as above, to avoid the last of these. The cause is a deadlock in Flutter's engine ([flutter/flutter#196508](https://github.com/flutter/flutter/issues/196508)) that the plugin cannot prevent. Rotating the device has not caused it in testing.
+- **On Android, a region slows rendering down** while it is on screen, and it is an opaque rectangle.
+- **A region trails its child by a frame or two,** and is empty for a moment when it comes back on screen. It suits values that rarely change, not animations or video.
+- **Only what the child paints in place is protected,** not the menus, tooltips or other overlays it opens. It must not contain platform views, textures, a `Navigator` or an `Overlay`.
+- **On macOS, Linux, Windows and the Web the child is shown unprotected** (check `SecureRegion.isSupported`), and so it is in an iOS app running on a Mac.
 
 The [guide](https://github.com/FlutterPlaza/no_screenshot/blob/development/doc/guide.md#secureregion-keep-one-widget-out-of-captures) has the full list.
 
