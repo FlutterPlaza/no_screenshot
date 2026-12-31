@@ -2,7 +2,7 @@
 
 Date: 2026-12-31
 Issue: [#164](https://github.com/FlutterPlaza/no_screenshot/issues/164)
-Status: implemented on `feat/secure-region-164`, experimental, awaiting on-device checks (see [Open items](#open-items))
+Status: implemented on `feat/secure-region-164`, experimental. Checked on an iPhone; not on a physical Android phone (see [Open items](#open-items))
 
 ## Goals
 
@@ -384,7 +384,22 @@ Android 12L (API 32) behaved like Android 16 with the first version of the nativ
 | After the first review, values left revealed behind the cover | The values are there in the first frame recorded | No value in the first frame; the values in the next |
 | After the second review | As after the first | As after the first |
 
-The simulator does not enforce secure layers for host-level screenshots, so capture behavior on iOS rests on the native snapshot test above and on a device check.
+The simulator does not enforce secure layers for host-level screenshots, so capture behavior on iOS rests on the native snapshot test above and on the device check below.
+
+### On a device
+
+iPhone 13, iOS 27.2.1, release build of the example app at `a004ddd` (the code as it is after the second review), checked by the maintainer on 2026-12-31 with the pay statement of the example, whose values are each a `SecureRegion` around an `ObscuredText`:
+
+| Check | Reported |
+|---|---|
+| A system screenshot with the values revealed | The values are missing, the rest of the page is there. (The maintainer asked whether that was intended while the values are revealed. It is: revealing changes what is on screen, a `SecureRegion` keeps its child out of captures either way. The README and the page of the example say so.) |
+| A screen recording while revealing and hiding the values | The values are missing from the recording |
+| The app switcher after leaving with the values revealed | The card shows no value |
+| Back in the app | The values are blurred again, and no readable value is seen on the way back |
+
+Nothing was reported against the two checks that came before those: the values blurred on screen until the eye is tapped, and a screenshot with the values hidden.
+
+What this adds to the simulator runs: on a device, and on an iOS version later than the one the native tests ran on (26.2), the secure field still has a canvas the view recognizes (a revealed value is displayed, which it is not without one), and the system leaves that canvas out of screenshots and recordings.
 
 ### The first-reveal investigation
 
@@ -440,9 +455,7 @@ The reviewer's own tests (94, in a scratch copy) were run against the final code
 
 ## Open items
 
-1. **On-device checks.** Not possible from the development machine:
-   - iPhone: screenshot and screen recording leave the values out, hidden and revealed; the app switcher card shows no value after leaving with values revealed; no revealed value flashes when returning, and the hidden ones are back a moment later.
-   - A physical Android phone, preferably one on which Flutter uses Vulkan: black rectangles in screenshots and recordings, correct colors, no flicker while scrolling.
+1. **A physical Android phone** has not been checked, only emulators (API 30, 32 and 36). Preferably one on which Flutter uses Vulkan: black rectangles in screenshots and recordings, correct colors, no flicker while scrolling. The iPhone checks are done; see *On a device*.
 2. **Android 11 and older** refuse the whole screenshot while a region is visible. That is the platform's behavior for any secure layer and is documented, but apps may want to know before adopting the widget.
 3. **`semanticsLabel`** defaults to the English word "Hidden". Apps pass a translation.
-4. The feature is marked experimental in the dartdoc, the README and the changelog until the device checks are in.
+4. **`SecureRegion` stays experimental** in the dartdoc, the README and the changelog for its first release. The iOS side rests on how UIKit builds a secure text field, which only the versions tried here vouch for (iOS 26.2 on the simulator, 27.2.1 on a device), and no physical Android phone has been checked. Where the field has no canvas the view recognizes, the region stays empty and says so (`no_secure_canvas`).
