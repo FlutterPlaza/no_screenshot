@@ -27,8 +27,12 @@ final class SecureRegionPlatformView: NSObject, FlutterPlatformView {
     let secureView: SecureRegionView
     private let channel: FlutterMethodChannel
 
-    init(frame: CGRect, viewId: Int64, messenger: FlutterBinaryMessenger) {
-        secureView = SecureRegionView(frame: frame)
+    convenience init(frame: CGRect, viewId: Int64, messenger: FlutterBinaryMessenger) {
+        self.init(secureView: SecureRegionView(frame: frame), viewId: viewId, messenger: messenger)
+    }
+
+    init(secureView: SecureRegionView, viewId: Int64, messenger: FlutterBinaryMessenger) {
+        self.secureView = secureView
         channel = FlutterMethodChannel(
             name: "\(secureRegionViewType)/\(viewId)",
             binaryMessenger: messenger
@@ -59,6 +63,16 @@ final class SecureRegionPlatformView: NSObject, FlutterPlatformView {
             result(FlutterMethodNotImplemented)
             return
         }
+        // Said out loud: the region would otherwise just stay empty, with
+        // nothing to tell why.
+        guard secureView.canShowImage else {
+            result(FlutterError(
+                code: "no_secure_canvas",
+                message: "This version of iOS has no secure canvas to show the region in",
+                details: nil
+            ))
+            return
+        }
         guard
             let arguments = call.arguments as? [String: Any],
             let width = arguments["width"] as? Int,
@@ -81,8 +95,10 @@ final class SecureRegionPlatformView: NSObject, FlutterPlatformView {
 /// Shows an image in a layer that iOS leaves out of screenshots, screen
 /// recordings and mirroring, without affecting anything around it.
 final class SecureRegionView: UIView {
-    /// Largest width or height accepted, in pixels.
+    /// Largest width or height accepted, in pixels, and largest number of
+    /// pixels (64 MiB of RGBA).
     private static let maximumDimension = 16_384
+    private static let maximumPixels = 16_777_216
 
     /// Owns the secure canvas. Only its layer is in the layer tree; the field
     /// is never part of the view hierarchy, where it could attract password
@@ -95,8 +111,20 @@ final class SecureRegionView: UIView {
     /// Whether the image is shown inside a secure canvas.
     private(set) var isProtected = false
 
-    /// `notifications` is where the app's lifecycle is announced.
-    init(frame: CGRect, notifications: NotificationCenter = .default) {
+    /// Whether the image has a layer to be shown in. It has none when the
+    /// secure field came without a canvas.
+    var canShowImage: Bool { imageLayer.superlayer != nil }
+
+    private let isCanvas: (CALayer) -> Bool
+
+    /// `notifications` is where the app's lifecycle is announced, and
+    /// `isCanvas` tells the secure canvas among the layers of a secure field.
+    init(
+        frame: CGRect,
+        notifications: NotificationCenter = .default,
+        isCanvas: @escaping (CALayer) -> Bool = SecureRegionView.isSecureCanvas
+    ) {
+        self.isCanvas = isCanvas
         super.init(frame: frame)
         // Touches belong to the Flutter widget underneath.
         isUserInteractionEnabled = false
@@ -156,11 +184,16 @@ final class SecureRegionView: UIView {
         addSubview(secureField)
         secureField.layoutIfNeeded()
         secureField.removeFromSuperview()
+        // Where the canvas sits among the layers of the field has changed
+        // from one version of iOS to the next, and may change again. A layer
+        // is only taken for it when it looks like it: in any other layer the
+        // image would be shown, and captured with the rest.
+        let sublayers = secureField.layer.sublayers ?? []
         let canvas: CALayer?
         if #available(iOS 17.0, *) {
-            canvas = secureField.layer.sublayers?.last
+            canvas = sublayers.last(where: isCanvas)
         } else {
-            canvas = secureField.layer.sublayers?.first
+            canvas = sublayers.first(where: isCanvas)
         }
         // Without a canvas there is no way to protect the image, so it is not
         // shown at all.
@@ -172,6 +205,14 @@ final class SecureRegionView: UIView {
         isProtected = true
     }
 
+    /// Whether `layer` belongs to the private view a secure field draws its
+    /// text in (`_UITextLayoutCanvasView`, or `_UITextFieldCanvasView` before
+    /// iOS 15), which is what iOS leaves out of captures.
+    static func isSecureCanvas(_ layer: CALayer) -> Bool {
+        guard let view = layer.delegate as? UIView else { return false }
+        return NSStringFromClass(type(of: view)).contains("CanvasView")
+    }
+
     /// Displays `pixels` (premultiplied RGBA, 8 bits per channel) at their
     /// natural size from the top left corner. Returns false, changing
     /// nothing, when they do not describe a `width` x `height` image.
@@ -180,6 +221,7 @@ final class SecureRegionView: UIView {
         guard
             (1...Self.maximumDimension).contains(width),
             (1...Self.maximumDimension).contains(height),
+            width * height <= Self.maximumPixels,
             pixelRatio > 0,
             pixelRatio.isFinite,
             pixels.count >= width * height * 4,

@@ -241,6 +241,82 @@ final class SecureRegionViewTests: XCTestCase {
         XCTAssertNil(view.imageLayer.contents)
     }
 
+    func testOversizedUpdatesChangeNothing() {
+        let view = SecureRegionView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+
+        // Too long on one side, and short enough on both with too many
+        // pixels. Each comes with all the bytes it asks for, so nothing but
+        // its size is wrong with it.
+        XCTAssertFalse(view.show(pixels: redPixels(16_385), width: 16_385, height: 1, pixelRatio: 1))
+        XCTAssertFalse(view.show(pixels: redPixels(16_385), width: 1, height: 16_385, pixelRatio: 1))
+        XCTAssertFalse(view.show(
+            pixels: Data(count: 4_096 * 4_097 * 4), width: 4_096, height: 4_097, pixelRatio: 1
+        ))
+        XCTAssertNil(view.imageLayer.contents)
+
+        // As long as a side can be.
+        XCTAssertTrue(view.show(pixels: redPixels(16_384), width: 16_384, height: 1, pixelRatio: 1))
+        XCTAssertTrue(view.show(pixels: redPixels(16_384), width: 1, height: 16_384, pixelRatio: 1))
+    }
+
+    func testImageGoesInTheCanvasOfTheSecureField() throws {
+        let view = SecureRegionView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+
+        let canvas = try XCTUnwrap(view.imageLayer.superlayer)
+        XCTAssertTrue(SecureRegionView.isSecureCanvas(canvas))
+        XCTAssertTrue(view.secureField.layer.sublayers?.contains(canvas) ?? false)
+        XCTAssertTrue(view.isProtected)
+        XCTAssertTrue(view.canShowImage)
+    }
+
+    func testNothingElseIsTakenForACanvas() {
+        // Layers a text field may well have next to its canvas, now or in a
+        // later version of iOS.
+        XCTAssertFalse(SecureRegionView.isSecureCanvas(CALayer()))
+        XCTAssertFalse(SecureRegionView.isSecureCanvas(UIView().layer))
+        XCTAssertFalse(SecureRegionView.isSecureCanvas(UILabel().layer))
+        XCTAssertFalse(SecureRegionView.isSecureCanvas(UITextField().layer))
+    }
+
+    func testNothingIsShownWithoutACanvas() {
+        // A version of iOS whose secure fields are built differently.
+        let view = SecureRegionView(
+            frame: CGRect(x: 0, y: 0, width: 100, height: 100), isCanvas: { _ in false }
+        )
+        window.addSubview(view)
+
+        view.show(pixels: redPixels(100 * 100), width: 100, height: 100, pixelRatio: 1)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+
+        // Shown without a canvas, the image would be in every capture.
+        XCTAssertFalse(view.isProtected)
+        XCTAssertFalse(view.canShowImage)
+        XCTAssertNil(view.imageLayer.superlayer)
+        XCTAssertEqual(color(of: onScreen(), at: CGPoint(x: 50, y: 50)), [0, 255, 0, 255])
+    }
+
+    func testUpdateCallSaysSoWhenThereIsNoCanvas() {
+        let messenger = RecordingMessenger()
+        let platformView = SecureRegionPlatformView(
+            secureView: SecureRegionView(frame: .zero, isCanvas: { _ in false }),
+            viewId: 11,
+            messenger: messenger
+        )
+        let codec = FlutterStandardMethodCodec.sharedInstance()
+
+        let reply = messenger.send(codec.encode(FlutterMethodCall(
+            methodName: "update",
+            arguments: [
+                "width": 4, "height": 2, "pixelRatio": 2.0,
+                "pixels": FlutterStandardTypedData(bytes: redPixels(8)),
+            ]
+        )), on: "com.flutterplaza.no_screenshot/secure_region/11")
+
+        // Dart reports it, where an empty region would have said nothing.
+        XCTAssertEqual((codec.decodeEnvelope(reply!) as? FlutterError)?.code, "no_secure_canvas")
+        XCTAssertNil(platformView.secureView.imageLayer.contents)
+    }
+
     func testTouchesPassThrough() {
         let view = SecureRegionView(frame: window.bounds)
         window.addSubview(view)
