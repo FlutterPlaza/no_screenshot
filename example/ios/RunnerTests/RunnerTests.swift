@@ -129,4 +129,17 @@ final class HostWindowTests: XCTestCase {
         XCTAssertTrue(window.subviews.isEmpty)
         call("overlayOff")
     }
+
+    // While an app-switcher overlay replaces the secure layer, the stream keeps reporting protection as on.
+    func testOverlayKeepsReportingProtectionWhileInactive() throws {
+        host = makeWindow()
+        call("screenshotWithColor")
+        XCTAssertEqual(try reportedProtection(), true)
+        plugin.handleWillResignActive()
+        XCTAssertEqual(try reportedProtection(), true)
+        plugin.handleDidBecomeActive()
+        XCTAssertEqual(try reportedProtection(), true)
+        call("overlayOff")
+        XCTAssertEqual(try reportedProtection(), false)
+    }
 }

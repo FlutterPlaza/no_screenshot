@@ -2,6 +2,7 @@
 
 - fix(ios): attach screenshot protection only to the Flutter host window and only while protection is requested. Restore the window layer when protection is disabled so temporary native alert windows are not modified.
 - fix(ios): retry pending screenshot protection and refresh screen recording detection when a pre-warmed Flutter engine gets a host window.
+- fix(ios): `isScreenshotProtectionOn` on the stream now reports whether protection is actually engaged, so it stays `false` until the Flutter host window is available. It keeps reporting `true` while an app-switcher overlay covers the window.
 
 ## 2.1.0
 
