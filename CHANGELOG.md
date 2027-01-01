@@ -1,3 +1,7 @@
+## 2.2.1
+
+- docs: added the contributors missing from the README: @mentz-sk, who wrote the iOS fixes of 2.2.0 ([#181](https://github.com/FlutterPlaza/no_screenshot/pull/181)), @paulanatoleclaudot-betclic ([#102](https://github.com/FlutterPlaza/no_screenshot/pull/102)) and @felixjunghans ([#7](https://github.com/FlutterPlaza/no_screenshot/pull/7)). No code changes.
+
 ## 2.2.0
 
 - feat(ios, android): added `SecureRegion` (experimental), a widget that keeps only its child out of screenshots and screen recordings while the rest of the screen stays capturable ([#164](https://github.com/FlutterPlaza/no_screenshot/issues/164)). The child is rasterized off screen and shown through a small native view the system leaves out of captures: on iOS the region is simply missing from the capture, on Android it is a black rectangle (Android 11 and older refuse the whole screenshot). The native view only ever holds the child as it is being drawn: it is emptied when the app leaves the screen, when the child stops being drawn (under another page, in a tab that is not selected, scrolled out of view) and whenever a copy fails. A view that cannot be emptied either is reported as an error and emptied at the next occasion. See the [guide](https://github.com/FlutterPlaza/no_screenshot/blob/development/doc/guide.md#10-per-widget-protection-experimental) for the limitations.
@@ -6,8 +10,8 @@
 - feat: added `ObscuredText` and `ObscuringMask`, which hide a text but leave readable the part that says what it is: the currency symbol of an amount (`ObscuringMask.money`), the separators of a date or an identification number (`date`, `ssn`, `phone`), the last four digits of a card (`cardNumber`), the domain of an email address (`email`). `alphanumeric`, `matching`, `custom` and subclasses cover other formats; a mask that finds nothing to hide hides everything.
 - `SecureRegion` combines with `ObscuredRegion` and `ObscuredText`, either way around, to keep a value from onlookers and out of captures at once.
 - docs: the README is now a short overview of every feature. What it used to say in detail (each feature with its options, what each platform does, limitations, upgrade notes, the API table) is in the [guide](https://github.com/FlutterPlaza/no_screenshot/blob/development/doc/guide.md).
-- fix(ios): attach screenshot protection only to the Flutter host window and only while protection is requested. Restore the window layer when protection is disabled so temporary native alert windows are not modified.
-- fix(ios): retry pending screenshot protection and refresh screen recording detection when a pre-warmed Flutter engine gets a host window.
+- fix(ios): attach screenshot protection only to the Flutter host window and only while protection is requested. Restore the window layer when protection is disabled so temporary native alert windows are not modified ([#181](https://github.com/FlutterPlaza/no_screenshot/pull/181)) by @mentz-sk.
+- fix(ios): retry pending screenshot protection and refresh screen recording detection when a pre-warmed Flutter engine gets a host window ([#181](https://github.com/FlutterPlaza/no_screenshot/pull/181)) by @mentz-sk.
 
 ## 2.1.0
 

@@ -192,6 +192,11 @@ Thanks to everyone who has contributed to this project!
 <td align="center"><a href="https://github.com/kefeh"><img src="https://github.com/kefeh.png" width="60" height="60" style="border-radius:50%" alt="@kefeh"><br><sub>@kefeh</sub></a></td>
 <td align="center"><a href="https://github.com/yar-tsar"><img src="https://github.com/yar-tsar.png" width="60" height="60" style="border-radius:50%" alt="@yar-tsar"><br><sub>@yar-tsar</sub></a></td>
 </tr>
+<tr>
+<td align="center"><a href="https://github.com/mentz-sk"><img src="https://github.com/mentz-sk.png" width="60" height="60" style="border-radius:50%" alt="@mentz-sk"><br><sub>@mentz-sk</sub></a></td>
+<td align="center"><a href="https://github.com/paulanatoleclaudot-betclic"><img src="https://github.com/paulanatoleclaudot-betclic.png" width="60" height="60" style="border-radius:50%" alt="@paulanatoleclaudot-betclic"><br><sub>@paulanatoleclaudot-betclic</sub></a></td>
+<td align="center"><a href="https://github.com/felixjunghans"><img src="https://github.com/felixjunghans.png" width="60" height="60" style="border-radius:50%" alt="@felixjunghans"><br><sub>@felixjunghans</sub></a></td>
+</tr>
 </table>
 
 ## License
